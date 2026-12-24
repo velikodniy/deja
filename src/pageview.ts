@@ -29,6 +29,15 @@ export interface ZoomAnchor {
   y: number;
 }
 
+interface RenderSize {
+  width: number;
+  height: number;
+}
+
+function sameSize(a: RenderSize | undefined, b: RenderSize) {
+  return a?.width === b.width && a.height === b.height;
+}
+
 interface Sheet {
   el: HTMLElement;
   img: HTMLImageElement;
@@ -60,7 +69,7 @@ export class PageView {
   private zoomScroll = { left: 0, top: 0, remainderX: 0, remainderY: 0 };
 
   private readonly visible = new Set<number>();
-  private readonly rendered = new Map<number, { url: string; width: number; height: number }>();
+  private readonly rendered = new Map<number, RenderSize & { url: string }>();
   /** Maps page index to its active render request ID so stale completions cannot clear newer work. */
   private readonly inFlight = new Map<number, number>();
   private queue: number[] = [];
@@ -273,8 +282,9 @@ export class PageView {
       if (!this.visible.has(index)) this.release(index);
     }
 
+    // Don't enqueue an active page: its own failure must not trigger a retry.
     this.queue = [...this.visible]
-      .filter((index) => this.needsRender(index) && !this.inFlight.has(index))
+      .filter((index) => !this.inFlight.has(index))
       .sort((a, b) => Math.abs(a - this.current) - Math.abs(b - this.current));
 
     this.pump();
@@ -285,10 +295,9 @@ export class PageView {
     if (this.renderTimer !== undefined) return;
     while (this.inFlight.size < MAX_IN_FLIGHT && this.queue.length > 0) {
       const index = this.queue.shift()!;
-      if (!this.visible.has(index) || !this.needsRender(index) || this.inFlight.has(index)) {
-        continue;
-      }
-      void this.render(index);
+      const size = this.targetRenderSize(index);
+      if (!size || sameSize(this.rendered.get(index), size)) continue;
+      void this.render(index, size);
     }
   }
 
@@ -299,41 +308,36 @@ export class PageView {
     return renderSize(page, box.width, window.devicePixelRatio || 1);
   }
 
-  private needsRender(
-    index: number,
-    entry: { width: number; height: number } | undefined = this.rendered.get(index),
-  ) {
-    const wanted = this.targetRenderSize(index);
-    if (!wanted) return false;
-    return !entry || entry.width !== wanted.width || entry.height !== wanted.height;
-  }
-
-  private async render(index: number) {
+  private async render(index: number, size: RenderSize) {
     const info = this.info;
-    const size = this.targetRenderSize(index);
-    if (!info || !size) return;
+    if (!info) return;
 
     const docId = info.id;
     const requestId = ++this.nextRequestId;
     this.inFlight.set(index, requestId);
     this.hooks.onBusyChange(true);
 
+    let target: RenderSize | null = null;
     try {
       const blob = await renderPage(docId, index, size.width, size.height);
-      if (!blob || docId !== this.info?.id || !this.visible.has(index)) return;
-      // The reader may have zoomed back to the image already on screen.
-      if (!this.needsRender(index)) return;
+      if (docId !== this.info?.id || !this.visible.has(index)) return;
+      target = this.targetRenderSize(index);
+      if (!blob || !target) return;
+
+      // Keep a matching image if the reader zoomed back while we were rendering.
+      const previous = this.rendered.get(index);
+      if (sameSize(previous, target)) return;
 
       const url = URL.createObjectURL(blob);
-      const previous = this.rendered.get(index);
       this.rendered.set(index, { url, width: size.width, height: size.height });
 
       const sheet = this.sheets[index];
       if (sheet) sheet.img.src = url;
       if (previous) URL.revokeObjectURL(previous.url);
     } catch (error) {
-      if (docId === this.info?.id && !this.needsRender(index, size)) {
-        this.hooks.onError(error);
+      if (docId === this.info?.id) {
+        target ??= this.targetRenderSize(index);
+        if (target && sameSize(size, target)) this.hooks.onError(error);
       }
     } finally {
       if (this.inFlight.get(index) === requestId) {
@@ -343,7 +347,10 @@ export class PageView {
         this.hooks.onBusyChange(this.inFlight.size > 0);
         // Requeue if scale changed while this render was in flight, without
         // automatically retrying failures at the same size.
-        if (this.renderTimer === undefined && this.visible.has(index) && this.needsRender(index, size)) {
+        if (
+          target && !sameSize(size, target) &&
+          this.visible.has(index) && this.renderTimer === undefined
+        ) {
           this.reconcile();
         } else {
           this.pump();
