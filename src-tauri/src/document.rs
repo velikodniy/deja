@@ -84,13 +84,10 @@ impl Library {
     pub fn open(&self, path: &Path) -> Result<DocumentInfo, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("Could not read this file: {e}"))?;
 
-        // `parse` handles bundled (self-contained) files; indirect documents
-        // keep their pages in sibling files and need the directory resolver.
-        let doc = DjVuDocument::parse(&bytes)
-            .or_else(|first| {
-                let dir = path.parent().unwrap_or_else(|| Path::new("."));
-                DjVuDocument::parse_from_dir(&bytes, dir).map_err(|_| first)
-            })
+        // `parse_from_dir` handles single-page, bundled, and indirect documents
+        // in one pass, resolving indirect sibling files relative to `path`.
+        let dir = path.parent().unwrap_or_else(|| Path::new("."));
+        let doc = DjVuDocument::parse_from_dir(&bytes, dir)
             .map_err(|e| format!("This does not look like a DjVu document: {e}"))?;
 
         // The pages own their chunk bytes now, so the file buffer can go.
@@ -110,7 +107,12 @@ impl Library {
             .map(|index| measure(&doc, index))
             .collect::<Result<Vec<_>, _>>()?;
 
-        *self.lock()? = Some(OpenDocument { doc });
+        // Replacing the document wholesale recovers from an earlier decode panic.
+        let mut guard = self.open.lock().unwrap_or_else(|e| {
+            self.open.clear_poison();
+            e.into_inner()
+        });
+        *guard = Some(OpenDocument { doc });
 
         Ok(DocumentInfo { name, pages })
     }
