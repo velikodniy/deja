@@ -74,19 +74,19 @@ async function pickFile() {
 
 // ── Zoom ────────────────────────────────────────────────────────────────────
 
-function applyZoom(anchor?: ZoomAnchor) {
+function applyZoom(anchor?: ZoomAnchor, debounce = false) {
   if (!info) return;
   scale = resolveScale(info.pages, zoom, {
     width: ui.stage.clientWidth,
     height: ui.stage.clientHeight,
   });
-  view.setScale(scale, anchor);
+  view.setScale(scale, anchor, debounce);
   syncZoom();
 }
 
-function setZoom(next: Zoom, anchor?: ZoomAnchor) {
+function setZoom(next: Zoom, anchor?: ZoomAnchor, debounce = false) {
   zoom = next;
-  applyZoom(anchor);
+  applyZoom(anchor, debounce);
 }
 
 const zoomBy = (dir: 1 | -1) => setZoom({ kind: "scale", value: step(scale, dir) });
@@ -209,7 +209,7 @@ ui.stage.addEventListener("gesturechange", (event) => {
   const pinch = event as PinchEvent;
   const value = clamp(scale * pinch.scale / gestureScale, MIN_SCALE, MAX_SCALE);
   gestureScale = pinch.scale;
-  setZoom({ kind: "scale", value }, { x: pinch.clientX, y: pinch.clientY });
+  setZoom({ kind: "scale", value }, { x: pinch.clientX, y: pinch.clientY }, true);
 }, { passive: false });
 
 ui.stage.addEventListener("gestureend", (event) => {
@@ -228,6 +228,7 @@ ui.stage.addEventListener(
     setZoom(
       { kind: "scale", value: clamp(scale * Math.exp(-event.deltaY / 320), MIN_SCALE, MAX_SCALE) },
       { x: event.clientX, y: event.clientY },
+      true,
     );
   },
   { passive: false },

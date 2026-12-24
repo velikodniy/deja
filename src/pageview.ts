@@ -14,6 +14,9 @@ const OVERSCAN = "1200px 0px";
  * the queue from running far ahead of where the reader actually is. */
 const MAX_IN_FLIGHT = 3;
 
+/** Coalesce backend re-renders during continuous pinch / wheel zoom gestures. */
+const ZOOM_RENDER_DEBOUNCE_MS = 90;
+
 export interface PageViewHooks {
   onCurrentChange(index: number): void;
   onBusyChange(busy: boolean): void;
@@ -44,14 +47,13 @@ export class PageView {
   private zoomScroll = { left: 0, top: 0, remainderX: 0, remainderY: 0 };
 
   private readonly visible = new Set<number>();
-  private readonly rendered = new Map<number, { url: string; generation: number }>();
+  private readonly rendered = new Map<number, { url: string; width: number; height: number }>();
   /** Maps page index to its active render request ID so stale completions cannot clear newer work. */
   private readonly inFlight = new Map<number, number>();
   private queue: number[] = [];
 
-  /** Bumped whenever existing images stop being valid, so late replies are dropped. */
-  private generation = 0;
   private nextRequestId = 0;
+  private renderTimer: number | undefined;
   private observer: IntersectionObserver;
   private scrollFrame = 0;
   /** Pages are only watched once they have a real size — see `setScale`. */
@@ -98,7 +100,8 @@ export class PageView {
 
   /** Replace the document. Caller follows with `setScale`. */
   setDocument(info: DocumentInfo) {
-    this.generation += 1;
+    window.clearTimeout(this.renderTimer);
+    this.renderTimer = undefined;
     for (const index of [...this.rendered.keys()]) this.release(index);
     this.observer.disconnect();
     this.visible.clear();
@@ -129,7 +132,7 @@ export class PageView {
   }
 
   /** Resize pages around a client point, defaulting to the viewing area's centre. */
-  setScale(scale: number, point?: ZoomAnchor) {
+  setScale(scale: number, point?: ZoomAnchor, debounce = false) {
     const changed = scale !== this.scale;
     this.scale = scale;
     if (!this.info) return;
@@ -200,8 +203,16 @@ export class PageView {
     if (changed) {
       // Existing images stay on screen, stretched, until their replacement
       // arrives — re-rendering should never flash the page white.
-      this.generation += 1;
-      this.reconcile();
+      window.clearTimeout(this.renderTimer);
+      this.renderTimer = undefined;
+      if (debounce) {
+        this.renderTimer = window.setTimeout(() => {
+          this.renderTimer = undefined;
+          this.reconcile();
+        }, ZOOM_RENDER_DEBOUNCE_MS);
+      } else {
+        this.reconcile();
+      }
     }
   }
 
@@ -237,48 +248,61 @@ export class PageView {
     }
   }
 
+  private targetRenderSize(index: number) {
+    const page = this.info?.pages[index];
+    if (!page) return null;
+    const box = pageBox(page, this.scale);
+    return renderSize(page, box.width, window.devicePixelRatio || 1);
+  }
+
   private needsRender(index: number) {
+    const wanted = this.targetRenderSize(index);
+    if (!wanted) return false;
     const entry = this.rendered.get(index);
-    return !entry || entry.generation !== this.generation;
+    return !entry || entry.width !== wanted.width || entry.height !== wanted.height;
   }
 
   private async render(index: number) {
     const info = this.info;
-    const page = info?.pages[index];
-    if (!info || !page) return;
+    const size = this.targetRenderSize(index);
+    if (!info || !size) return;
 
-    const token = this.generation;
+    const docId = info.id;
     const requestId = ++this.nextRequestId;
     this.inFlight.set(index, requestId);
     this.hooks.onBusyChange(true);
+    let succeeded = false;
 
     try {
-      const box = pageBox(page, this.scale);
-      const size = renderSize(page, box.width, window.devicePixelRatio || 1);
-      const blob = await renderPage(info.id, index, size.width, size.height);
-      if (!blob || token !== this.generation || !this.visible.has(index)) return;
+      const blob = await renderPage(docId, index, size.width, size.height);
+      if (!blob || docId !== this.info?.id || !this.visible.has(index)) return;
 
       const url = URL.createObjectURL(blob);
       const previous = this.rendered.get(index);
-      this.rendered.set(index, { url, generation: token });
+      this.rendered.set(index, { url, width: size.width, height: size.height });
 
       const img = this.sheets[index]?.firstElementChild as HTMLImageElement | undefined;
       if (img) img.src = url;
       if (previous) URL.revokeObjectURL(previous.url);
+      succeeded = true;
     } catch (error) {
-      if (token === this.generation) {
+      if (docId === this.info?.id) {
         this.hooks.onError(typeof error === "string" ? error : String(error));
       }
     } finally {
       if (this.inFlight.get(index) === requestId) {
         this.inFlight.delete(index);
       }
-      this.hooks.onBusyChange(this.inFlight.size > 0);
-      // Invalidated requests were excluded from the replacement queue while
-      // in flight. Requeue them now, without automatically retrying failures
-      // from the current generation.
-      if (token !== this.generation) this.reconcile();
-      else this.pump();
+      if (docId === this.info?.id) {
+        this.hooks.onBusyChange(this.inFlight.size > 0);
+        // Requeue if scale changed while this render was in flight, without
+        // automatically retrying failures at the same size.
+        if (succeeded && this.renderTimer === undefined && this.needsRender(index)) {
+          this.reconcile();
+        } else {
+          this.pump();
+        }
+      }
     }
   }
 
