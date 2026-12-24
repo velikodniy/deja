@@ -13,6 +13,7 @@
 //!   resolution there is no further detail to recover, so deep zoom costs the
 //!   viewer no extra memory — the image is simply scaled up for display.
 
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::path::Path;
@@ -20,7 +21,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use djvu_rs::djvu_document::DjVuDocument;
 use djvu_rs::djvu_render::{render_pixmap, RenderOptions};
-use djvu_rs::{Pixmap, Rotation};
+use djvu_rs::iff::{self, Chunk};
+use djvu_rs::{bzz, bzz_encode, Pixmap, Rotation};
 use serde::Serialize;
 
 /// Ceiling for retained per-page decode caches. At the crate's measured ~11 MB
@@ -85,14 +87,17 @@ impl Library {
     /// Parse `path` and make it the current document.
     pub fn open(&self, path: &Path) -> Result<DocumentInfo, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("Could not read this file: {e}"))?;
+        let normalized = normalize_legacy_dirm_ids(&bytes);
+        let source = normalized.as_deref().unwrap_or(&bytes);
 
         // `parse_from_dir` handles single-page, bundled, and indirect documents
         // in one pass, resolving indirect sibling files relative to `path`.
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let doc = DjVuDocument::parse_from_dir(&bytes, dir)
+        let doc = DjVuDocument::parse_from_dir(source, dir)
             .map_err(|e| format!("This does not look like a DjVu document: {e}"))?;
 
-        // The pages own their chunk bytes now, so the file buffer can go.
+        // The pages own their chunk bytes now, so the file buffers can go.
+        drop(normalized);
         drop(bytes);
 
         let page_count = doc.page_count();
@@ -255,6 +260,193 @@ fn png_err(e: impl fmt::Display) -> String {
     format!("Could not encode the page: {e}")
 }
 
+/// Older bundled DjVu scans sometimes store non-UTF-8 component IDs (e.g.
+/// legacy Cyrillic bytes) in `DIRM` and `INCL` chunks, which `djvu-rs` drops
+/// or collides under UTF-8 decoding. Rewrite those IDs to collision-free ASCII
+/// before parsing; normal UTF-8 documents return `None` without copying.
+fn normalize_legacy_dirm_ids(bytes: &[u8]) -> Option<Vec<u8>> {
+    let dirm = find_bundled_dirm(bytes)?;
+    let count = u16::from_be_bytes([dirm[1], dirm[2]]) as usize;
+    let meta_start = 3 + count * 4;
+    let meta = bzz::bzz_decode(dirm.get(meta_start..)?).ok()?;
+    if !has_non_utf8_dirm_strings(&meta, count)? {
+        return None;
+    }
+
+    let mut file = iff::parse(bytes).ok()?;
+    let Chunk::Form { children, .. } = &mut file.root else {
+        return None;
+    };
+
+    let replacements = rewrite_dirm_chunk(children, count, meta_start, &meta)?;
+    for chunk in children.iter_mut() {
+        let Chunk::Form { children, .. } = chunk else {
+            continue;
+        };
+        for child in children {
+            if let Chunk::Leaf { id, data } = child {
+                if id == b"INCL" {
+                    if let Some(replacement) = replacements.get(data.trim_ascii_end()) {
+                        *data = replacement.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = iff::emit(&file);
+    patch_bundled_dirm_offsets(&mut out, count);
+    Some(out)
+}
+
+fn find_bundled_dirm(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 16 || &bytes[..8] != b"AT&TFORM" || &bytes[12..16] != b"DJVM" {
+        return None;
+    }
+    let mut pos = 16usize;
+    while pos.checked_add(8)? <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let len = u32::from_be_bytes(bytes[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let payload_end = pos.checked_add(8)?.checked_add(len)?;
+        let payload = bytes.get(pos + 8..payload_end)?;
+        if id == b"DIRM" {
+            return (payload.len() >= 3 && payload[0] & 0x80 != 0).then_some(payload);
+        }
+        pos = payload_end.checked_add(len & 1)?;
+    }
+    None
+}
+
+fn read_cstr<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    let rest = data.get(*pos..)?;
+    let nul = rest.iter().position(|&b| b == 0)?;
+    *pos += nul + 1;
+    Some(&rest[..nul])
+}
+
+fn has_non_utf8_dirm_strings(meta: &[u8], count: usize) -> Option<bool> {
+    let flags = meta.get(count * 3..count * 4)?;
+    let mut pos = count * 4;
+    for &flag in flags {
+        if std::str::from_utf8(read_cstr(meta, &mut pos)?).is_err() {
+            return Some(true);
+        }
+        for mask in [0x80, 0x40] {
+            if flag & mask != 0 && std::str::from_utf8(read_cstr(meta, &mut pos)?).is_err() {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
+}
+
+fn rewrite_dirm_chunk(
+    children: &mut [Chunk],
+    count: usize,
+    meta_start: usize,
+    meta: &[u8],
+) -> Option<BTreeMap<Vec<u8>, Vec<u8>>> {
+    let flags = meta.get(count * 3..count * 4)?;
+
+    // Collect existing UTF-8 IDs so generated ASCII IDs cannot collide with them.
+    let mut existing = HashSet::new();
+    let mut scan = count * 4;
+    for &flag in flags {
+        let raw_id = read_cstr(meta, &mut scan)?;
+        if std::str::from_utf8(raw_id).is_ok() {
+            existing.insert(raw_id.to_vec());
+        }
+        for mask in [0x80, 0x40] {
+            if flag & mask != 0 {
+                read_cstr(meta, &mut scan)?;
+            }
+        }
+    }
+
+    let mut new_meta = Vec::with_capacity(meta.len());
+    new_meta.extend_from_slice(meta.get(..count * 4)?);
+    let mut replacements = BTreeMap::new();
+    let mut pos = count * 4;
+
+    for &flag in flags {
+        let raw_id = read_cstr(meta, &mut pos)?;
+        if std::str::from_utf8(raw_id).is_ok() {
+            new_meta.extend_from_slice(raw_id);
+        } else {
+            let ascii = replacements
+                .entry(raw_id.to_vec())
+                .or_insert_with(|| unique_ascii_id(raw_id, &mut existing));
+            new_meta.extend_from_slice(ascii);
+        }
+        new_meta.push(0);
+
+        for mask in [0x80, 0x40] {
+            if flag & mask != 0 {
+                let raw = read_cstr(meta, &mut pos)?;
+                match std::str::from_utf8(raw) {
+                    Ok(_) => new_meta.extend_from_slice(raw),
+                    Err(_) => new_meta.extend_from_slice(String::from_utf8_lossy(raw).as_bytes()),
+                }
+                new_meta.push(0);
+            }
+        }
+    }
+
+    let dirm_data = children.iter_mut().find_map(|chunk| match chunk {
+        Chunk::Leaf { id, data } if id == b"DIRM" => Some(data),
+        _ => None,
+    })?;
+    dirm_data.truncate(meta_start);
+    dirm_data.extend(bzz_encode::bzz_encode(&new_meta));
+    Some(replacements)
+}
+
+fn unique_ascii_id(raw: &[u8], existing: &mut HashSet<Vec<u8>>) -> Vec<u8> {
+    let mut base = String::from("__deja_");
+    for &byte in raw {
+        let _ = fmt::write(&mut base, format_args!("{byte:02x}"));
+    }
+    let mut candidate = base.clone().into_bytes();
+    let mut suffix = 1usize;
+    while !existing.insert(candidate.clone()) {
+        candidate = format!("{base}_{suffix}").into_bytes();
+        suffix += 1;
+    }
+    candidate
+}
+
+fn patch_bundled_dirm_offsets(out: &mut [u8], count: usize) {
+    let mut dirm_table = None;
+    let mut form_offsets = Vec::with_capacity(count);
+    let mut pos = 16usize;
+
+    while pos + 8 <= out.len() {
+        let id = &out[pos..pos + 4];
+        let len = u32::from_be_bytes([out[pos + 4], out[pos + 5], out[pos + 6], out[pos + 7]]) as usize;
+        if id == b"DIRM" {
+            dirm_table = Some(pos + 8 + 3);
+        } else if id == b"FORM" {
+            form_offsets.push(pos as u32);
+        }
+        let Some(next) = pos
+            .checked_add(8)
+            .and_then(|p| p.checked_add(len))
+            .and_then(|p| p.checked_add(len & 1))
+        else {
+            return;
+        };
+        pos = next;
+    }
+
+    if let Some(table) = dirm_table {
+        if form_offsets.len() == count && table + count * 4 <= out.len() {
+            for (i, offset) in form_offsets.into_iter().enumerate() {
+                out[table + i * 4..table + (i + 1) * 4].copy_from_slice(&offset.to_be_bytes());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -313,6 +505,164 @@ mod tests {
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "expected a PNG signature");
         assert!(png.len() > 100);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn legacy_dictionary_ids_render_without_collisions() {
+        let original_bytes = build_two_dict_bundle();
+        let path = std::env::temp_dir().join(format!("deja-legacy-{}.djvu", std::process::id()));
+        std::fs::write(&path, &original_bytes).expect("write sample");
+
+        let library = Library::default();
+        let info = library.open(&path).expect("open original");
+        let expected: Vec<_> = (0..info.pages.len())
+            .map(|index| library.render(index, PAGE_W, PAGE_H).expect("original page"))
+            .collect();
+
+        let legacy_bytes = rewrite_bundle_ids_to_colliding_legacy(&original_bytes);
+        std::fs::write(&path, &legacy_bytes).expect("write legacy document");
+
+        let info = library.open(&path).expect("open legacy document");
+        assert_eq!(info.pages.len(), expected.len());
+        for (index, expected_png) in expected.iter().enumerate() {
+            assert_eq!(
+                &library.render(index, PAGE_W, PAGE_H).expect("legacy page"),
+                expected_png,
+                "legacy dictionary lookup changed page {index}"
+            );
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Build a bundled DJVM with two distinct shared symbol dictionaries so a
+    /// colliding dictionary lookup visibly corrupts one pair of pages.
+    fn build_two_dict_bundle() -> Vec<u8> {
+        let bundles: Vec<_> = [5, 9]
+            .into_iter()
+            .map(|symbol_width| {
+                let mut page = Pixmap::white(PAGE_W, PAGE_H);
+                for y in 40..52 {
+                    for x in 40..40 + symbol_width {
+                        page.set_rgb(x, y, 0, 0, 0);
+                    }
+                }
+                encode_djvm_layered_shared(
+                    &[page.clone(), page],
+                    EncodeQuality::Quality,
+                    DPI,
+                    None,
+                    2,
+                )
+                .expect("encode shared symbols")
+            })
+            .collect();
+
+        let mut writer = djvu_rs::djvm::DjvmStreamWriter::new(
+            Vec::new(),
+            djvu_rs::djvm::DjvmSpool::Memory,
+        )
+        .expect("bundle writer");
+
+        for (bundle_index, bundle) in bundles.iter().enumerate() {
+            let file = iff::parse(bundle).expect("parse symbol bundle");
+            let Chunk::Form { children, .. } = file.root else {
+                unreachable!()
+            };
+            let dict_id = format!("dict000{bundle_index}.djvi");
+            for (index, component) in children.into_iter().enumerate() {
+                let Chunk::Form {
+                    secondary_id,
+                    mut children,
+                    ..
+                } = component
+                else {
+                    continue;
+                };
+                for child in &mut children {
+                    if let Chunk::Leaf { id, data } = child {
+                        if id == b"INCL" {
+                            *data = dict_id.as_bytes().to_vec();
+                        }
+                    }
+                }
+                let parts: Vec<_> = children.iter().map(iff::EmitPart::Chunk).collect();
+                let emitted = iff::partial_emit(secondary_id, &parts).expect("emit component");
+                let shared = secondary_id == *b"DJVI";
+                let id = if shared {
+                    dict_id.clone()
+                } else {
+                    format!("d{bundle_index}p{index:04}.djvu")
+                };
+                writer
+                    .add_component(&id, if shared { 0 } else { 1 }, &emitted)
+                    .expect("append component");
+            }
+        }
+        writer.finish().expect("finish bundle")
+    }
+
+    /// Replace every component ID with distinct non-UTF-8 bytes that collapse
+    /// to identical text under lossy UTF-8 decoding.
+    fn rewrite_bundle_ids_to_colliding_legacy(bytes: &[u8]) -> Vec<u8> {
+        let mut file = iff::parse(bytes).expect("parse container");
+        let Chunk::Form { children, .. } = &mut file.root else {
+            panic!("expected bundled document");
+        };
+
+        let mut replacements = BTreeMap::new();
+        let mut count = 0usize;
+        for chunk in children.iter_mut() {
+            let Chunk::Leaf { id, data } = chunk else {
+                continue;
+            };
+            if id != b"DIRM" {
+                continue;
+            }
+            count = u16::from_be_bytes([data[1], data[2]]) as usize;
+            let meta_start = 3 + count * 4;
+            let mut meta = bzz::bzz_decode(&data[meta_start..]).expect("decode directory");
+            let flags = meta[count * 3..count * 4].to_vec();
+            let mut pos = count * 4;
+            for (index, flag) in flags.into_iter().enumerate() {
+                let end = pos + meta[pos..].iter().position(|&b| b == 0).expect("id");
+                let original = meta[pos..end].to_vec();
+                let mut legacy = vec![b'x'; original.len()];
+                legacy[0] = 0x80 + index as u8;
+                meta[pos..end].copy_from_slice(&legacy);
+                replacements.insert(original, legacy);
+                pos = end + 1;
+                for mask in [0x80, 0x40] {
+                    if flag & mask != 0 {
+                        pos += meta[pos..].iter().position(|&b| b == 0).expect("name/title") + 1;
+                    }
+                }
+            }
+            data.truncate(meta_start);
+            data.extend(bzz_encode::bzz_encode(&meta));
+        }
+
+        let mut dictionary_ids = std::collections::BTreeSet::new();
+        for chunk in children.iter_mut() {
+            let Chunk::Form { children, .. } = chunk else {
+                continue;
+            };
+            for chunk in children {
+                if let Chunk::Leaf { id, data } = chunk {
+                    if id == b"INCL" {
+                        *data = replacements.get(data).expect("dictionary id").clone();
+                        dictionary_ids.insert(data.clone());
+                    }
+                }
+            }
+        }
+        assert!(dictionary_ids.len() >= 2, "exercise distinct shared dictionaries");
+        let mut lossy_names = dictionary_ids.iter().map(|id| String::from_utf8_lossy(id));
+        let first = lossy_names.next().expect("dictionary reference");
+        assert!(lossy_names.all(|name| name == first), "exercise lossy-name collisions");
+
+        let mut out = iff::emit(&file);
+        patch_bundled_dirm_offsets(&mut out, count);
+        out
     }
 
     #[test]
