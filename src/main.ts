@@ -224,14 +224,14 @@ let gestureScale: number | null = null;
 ui.stage.addEventListener("gesturestart", (event) => {
   event.preventDefault();
   const pinch = event as PinchEvent;
-  if (info && pinch.scale > 0) gestureScale = pinch.scale;
+  gestureScale = info && Number.isFinite(pinch.scale) && pinch.scale > 0 ? pinch.scale : null;
 }, { passive: false });
 
 ui.stage.addEventListener("gesturechange", (event) => {
   if (gestureScale === null) return;
   event.preventDefault();
   const pinch = event as PinchEvent;
-  if (pinch.scale <= 0) return;
+  if (!Number.isFinite(pinch.scale) || pinch.scale <= 0) return;
   const value = clamp(scale * pinch.scale / gestureScale, MIN_SCALE, MAX_SCALE);
   gestureScale = pinch.scale;
   setZoom({ kind: "scale", value }, { x: pinch.clientX, y: pinch.clientY }, true);
