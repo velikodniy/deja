@@ -59,7 +59,8 @@ function load(path: string): Promise<void> {
       ui.docName.textContent = opened.name;
       const total = String(opened.pages.length);
       ui.pageCount.textContent = total;
-      ui.pageInput.style.width = `${Math.max(2, total.length)}ch`;
+      // WebKit reserves one extra pixel for the caret after the last digit.
+      ui.pageInput.style.width = `calc(${total.length}ch + 1px)`;
       void getCurrentWindow().setTitle(`${opened.name} — Deja`);
 
       view.setDocument(opened);
