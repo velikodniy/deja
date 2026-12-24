@@ -64,7 +64,24 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         menu = menu.item(&app_menu);
     }
 
-    menu = menu.item(&file).item(&view).item(&go);
+    menu = menu.item(&file);
+
+    #[cfg(target_os = "macos")]
+    {
+        // WKWebView relies on a native Edit menu for ⌘C/⌘V/⌘A in text inputs.
+        let edit = SubmenuBuilder::new(app, "Edit")
+            .undo()
+            .redo()
+            .separator()
+            .cut()
+            .copy()
+            .paste()
+            .select_all()
+            .build()?;
+        menu = menu.item(&edit);
+    }
+
+    menu = menu.item(&view).item(&go);
 
     #[cfg(target_os = "macos")]
     {
