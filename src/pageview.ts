@@ -1,5 +1,5 @@
 import { renderPage, type DocumentInfo } from "./api";
-import { clamp, GAP, pageBox, renderSize } from "./zoom";
+import { clamp, GAP, pageBox, renderSize, resolveScale, type Zoom } from "./zoom";
 
 /**
  * How far outside the viewport a page is still worth having ready. This is the
@@ -53,7 +53,7 @@ interface AnchorSnapshot {
 export class PageView {
   private info: DocumentInfo | null = null;
   private sheets: Sheet[] = [];
-  private scale = Number.NaN;
+  private resolvedScale = 1;
   private current = 0;
   // Scroll offsets may be rounded to whole CSS pixels. Carry the remainder
   // forward so hundreds of tiny gesture updates do not accumulate anchor drift.
@@ -69,8 +69,6 @@ export class PageView {
   private renderTimer: number | undefined;
   private observer: IntersectionObserver;
   private scrollFrame = 0;
-  /** Pages are only watched once they have a real size — see `setScale`. */
-  private watching = false;
 
   constructor(
     private readonly stage: HTMLElement,
@@ -111,8 +109,12 @@ export class PageView {
     return this.current;
   }
 
-  /** Replace the document. Caller follows with `setScale`. */
-  setDocument(info: DocumentInfo) {
+  get scale() {
+    return this.resolvedScale;
+  }
+
+  /** Replace the document and lay out its pages before starting observation. */
+  setDocument(info: DocumentInfo, zoom: Zoom) {
     window.clearTimeout(this.renderTimer);
     this.renderTimer = undefined;
     for (const index of [...this.rendered.keys()]) this.release(index);
@@ -125,8 +127,6 @@ export class PageView {
     this.queue = [];
     this.current = 0;
     this.info = info;
-    // Forces the next setScale to count as a change and lay everything out.
-    this.scale = Number.NaN;
     this.zoomScroll = { left: 0, top: 0, remainderX: 0, remainderY: 0 };
 
     this.sheets = info.pages.map((_, index) => {
@@ -141,31 +141,22 @@ export class PageView {
     });
 
     this.docEl.replaceChildren(...this.sheets.map((sheet) => sheet.el));
-    this.watching = false;
     this.stage.scrollLeft = 0;
     this.stage.scrollTop = 0;
+
+    // Measure after replacement so the previous document's scrollbars don't affect fit.
+    this.layoutSheets(zoom);
+    for (const { el } of this.sheets) this.observer.observe(el);
   }
 
   /** Resize pages around a client point, defaulting to the viewing area's centre. */
-  setScale(scale: number, point?: ZoomAnchor, debounce = false) {
-    const changed = scale !== this.scale;
-    this.scale = scale;
-    if (!this.info) return;
-
+  setZoom(zoom: Zoom, point?: ZoomAnchor, debounce = false) {
+    const previousScale = this.scale;
     const anchor = this.captureAnchor(point);
-    this.layoutSheets(scale);
+    this.layoutSheets(zoom);
     if (anchor) this.restoreAnchor(anchor);
 
-    if (!this.watching) {
-      // First layout: start watching now that every page has a real box, so the
-      // observer reports the handful of pages actually on screen rather than
-      // the whole document stacked at zero height.
-      this.watching = true;
-      for (const { el } of this.sheets) this.observer.observe(el);
-      return;
-    }
-
-    if (changed) this.scheduleRerender(debounce);
+    if (this.scale !== previousScale) this.scheduleRerender(debounce);
   }
 
   scrollToPage(index: number) {
@@ -222,12 +213,16 @@ export class PageView {
     };
   }
 
-  private layoutSheets(scale: number) {
+  private layoutSheets(zoom: Zoom) {
     if (!this.info) return;
+    this.resolvedScale = resolveScale(this.info.pages, zoom, {
+      width: this.stage.clientWidth,
+      height: this.stage.clientHeight,
+    });
     this.info.pages.forEach((page, index) => {
       const sheet = this.sheets[index];
       if (!sheet) return;
-      const box = pageBox(page, scale);
+      const box = pageBox(page, this.scale);
       sheet.el.style.width = `${box.width}px`;
       sheet.el.style.height = `${box.height}px`;
     });

@@ -5,7 +5,7 @@ import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 
 import { openDocument, takePendingOpen, type DocumentInfo } from "./api";
 import { PageView, type ZoomAnchor } from "./pageview";
-import { clamp, formatScale, MAX_SCALE, MIN_SCALE, resolveScale, step, type Zoom } from "./zoom";
+import { clamp, formatScale, MAX_SCALE, MIN_SCALE, step, type Zoom } from "./zoom";
 
 function el<T extends HTMLElement = HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -31,7 +31,6 @@ const ui = {
 
 let info: DocumentInfo | null = null;
 let zoom: Zoom = { kind: "fit-width" };
-let scale = 1;
 
 const view = new PageView(ui.stage, ui.doc, {
   onCurrentChange: syncPager,
@@ -63,8 +62,8 @@ function load(path: string): Promise<void> {
       ui.pageInput.style.width = `calc(${total.length}ch + 1px)`;
       void getCurrentWindow().setTitle(`${opened.name} — Deja`);
 
-      view.setDocument(opened);
-      applyZoom();
+      view.setDocument(opened, zoom);
+      syncZoom();
       syncPager(0);
       dismissError();
       ui.stage.focus();
@@ -89,23 +88,14 @@ async function pickFile() {
 
 // ── Zoom ────────────────────────────────────────────────────────────────────
 
-function applyZoom(anchor?: ZoomAnchor, debounce = false) {
-  if (!info) return;
-  scale = resolveScale(info.pages, zoom, {
-    width: ui.stage.clientWidth,
-    height: ui.stage.clientHeight,
-  });
-  view.setScale(scale, anchor, debounce);
-  syncZoom();
-}
-
 function setZoom(next: Zoom, anchor?: ZoomAnchor, debounce = false) {
   if (!info) return;
   zoom = next;
-  applyZoom(anchor, debounce);
+  view.setZoom(zoom, anchor, debounce);
+  syncZoom();
 }
 
-const zoomBy = (dir: 1 | -1) => setZoom({ kind: "scale", value: step(scale, dir) });
+const zoomBy = (dir: 1 | -1) => setZoom({ kind: "scale", value: step(view.scale, dir) });
 
 // ── Commands, shared by the menu, the toolbar and the keyboard ──────────────
 
@@ -147,7 +137,7 @@ function syncPager(current: number) {
 }
 
 function syncZoom() {
-  ui.zoomLevel.textContent = formatScale(scale);
+  ui.zoomLevel.textContent = formatScale(view.scale);
   ui.fitWidth.setAttribute("aria-pressed", String(zoom.kind === "fit-width"));
   ui.fitPage.setAttribute("aria-pressed", String(zoom.kind === "fit-page"));
 }
@@ -214,7 +204,7 @@ let resizeTimer: number | undefined;
 window.addEventListener("resize", () => {
   if (!info || zoom.kind === "scale") return;
   window.clearTimeout(resizeTimer);
-  resizeTimer = window.setTimeout(applyZoom, 120);
+  resizeTimer = window.setTimeout(() => setZoom(zoom), 120);
 });
 
 // WebKit reports native trackpad pinches as cumulative gesture scales.
@@ -232,7 +222,7 @@ ui.stage.addEventListener("gesturechange", (event) => {
   event.preventDefault();
   const pinch = event as PinchEvent;
   if (!Number.isFinite(pinch.scale) || pinch.scale <= 0) return;
-  const value = clamp(scale * pinch.scale / gestureScale, MIN_SCALE, MAX_SCALE);
+  const value = clamp(view.scale * pinch.scale / gestureScale, MIN_SCALE, MAX_SCALE);
   gestureScale = pinch.scale;
   setZoom({ kind: "scale", value }, { x: pinch.clientX, y: pinch.clientY }, true);
 }, { passive: false });
@@ -255,7 +245,7 @@ ui.stage.addEventListener(
     event.preventDefault();
     if (!info || gestureScale !== null) return;
     setZoom(
-      { kind: "scale", value: clamp(scale * Math.exp(-event.deltaY / 320), MIN_SCALE, MAX_SCALE) },
+      { kind: "scale", value: clamp(view.scale * Math.exp(-event.deltaY / 320), MIN_SCALE, MAX_SCALE) },
       { x: event.clientX, y: event.clientY },
       true,
     );
