@@ -449,6 +449,9 @@ fn patch_bundled_dirm_offsets(out: &mut [u8], count: usize) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use djvu_rs::djvu_encode::{encode_djvm_layered_shared, EncodeQuality};
 
@@ -456,12 +459,36 @@ mod tests {
     const PAGE_W: u32 = 420;
     const PAGE_H: u32 = 560;
 
-    /// Write a small multi-page document to a temp path and open it.
-    fn sample(pages: usize) -> (Library, std::path::PathBuf) {
+    /// Unique temp file that cleans itself up even if an assertion panics.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn write(bytes: &[u8]) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("deja-test-{}-{n}.djvu", std::process::id()));
+            std::fs::write(&path, bytes).expect("write temp djvu");
+            TempFile(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    /// Write a small multi-page document to a temp file and open it.
+    fn sample(pages: usize) -> (Library, DocumentInfo, TempFile) {
         sample_with_budget(pages, RENDER_CACHE_BUDGET)
     }
 
-    fn sample_with_budget(pages: usize, budget: usize) -> (Library, std::path::PathBuf) {
+    fn sample_with_budget(pages: usize, budget: usize) -> (Library, DocumentInfo, TempFile) {
         let pixmaps: Vec<Pixmap> = (0..pages)
             .map(|n| {
                 let mut pm = Pixmap::white(PAGE_W, PAGE_H);
@@ -477,52 +504,43 @@ mod tests {
 
         let bytes = encode_djvm_layered_shared(&pixmaps, EncodeQuality::Quality, DPI, None, 2)
             .expect("encode");
-        let path = std::env::temp_dir().join(format!("deja-test-{pages}-{budget}.djvu"));
-        std::fs::write(&path, bytes).expect("write");
+        let file = TempFile::write(&bytes);
 
         let library = Library::with_budget(budget);
-        library.open(&path).expect("open");
-        (library, path)
+        let info = library.open(file.path()).expect("open");
+        (library, info, file)
     }
 
     #[test]
-    fn opens_and_reports_every_page_size() {
-        let (library, path) = sample(4);
-        let info = library.open(&path).expect("reopen");
+    fn opens_reports_page_sizes_and_renders_png() {
+        let (library, info, _file) = sample(4);
         assert_eq!(info.pages.len(), 4);
         for size in &info.pages {
             assert_eq!((size.width, size.height), (PAGE_W, PAGE_H));
             assert_eq!(size.dpi, DPI);
         }
-        assert!(library.render(9, 100, 100).is_err(), "page past the end must fail");
-        let _ = std::fs::remove_file(path);
-    }
 
-    #[test]
-    fn renders_a_png() {
-        let (library, path) = sample(3);
         let png = library.render(1, PAGE_W, PAGE_H).expect("render");
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "expected a PNG signature");
         assert!(png.len() > 100);
-        let _ = std::fs::remove_file(path);
+        assert!(library.render(9, 100, 100).is_err(), "page past the end must fail");
     }
 
     #[test]
     fn legacy_dictionary_ids_render_without_collisions() {
         let original_bytes = build_two_dict_bundle();
-        let path = std::env::temp_dir().join(format!("deja-legacy-{}.djvu", std::process::id()));
-        std::fs::write(&path, &original_bytes).expect("write sample");
+        let file = TempFile::write(&original_bytes);
 
         let library = Library::default();
-        let info = library.open(&path).expect("open original");
+        let info = library.open(file.path()).expect("open original");
         let expected: Vec<_> = (0..info.pages.len())
             .map(|index| library.render(index, PAGE_W, PAGE_H).expect("original page"))
             .collect();
 
         let legacy_bytes = rewrite_bundle_ids_to_colliding_legacy(&original_bytes);
-        std::fs::write(&path, &legacy_bytes).expect("write legacy document");
+        std::fs::write(file.path(), &legacy_bytes).expect("write legacy document");
 
-        let info = library.open(&path).expect("open legacy document");
+        let info = library.open(file.path()).expect("open legacy document");
         assert_eq!(info.pages.len(), expected.len());
         for (index, expected_png) in expected.iter().enumerate() {
             assert_eq!(
@@ -531,7 +549,6 @@ mod tests {
                 "legacy dictionary lookup changed page {index}"
             );
         }
-        let _ = std::fs::remove_file(path);
     }
 
     /// Build a bundled DJVM with two distinct shared symbol dictionaries so a
@@ -667,8 +684,8 @@ mod tests {
 
     #[test]
     fn quarter_turn_renders_match_display_dimensions() {
-        let (library, path) = sample(1);
-        let mut bytes = std::fs::read(&path).expect("read sample");
+        let (library, _info, file) = sample(1);
+        let mut bytes = std::fs::read(file.path()).expect("read sample");
         let info = bytes
             .windows(8)
             .position(|chunk| chunk == b"INFO\0\0\0\x0a")
@@ -676,8 +693,8 @@ mod tests {
 
         for rotation in [5, 6] {
             bytes[info + 8 + 9] = rotation;
-            std::fs::write(&path, &bytes).expect("write rotation");
-            let opened = library.open(&path).expect("open rotated page");
+            std::fs::write(file.path(), &bytes).expect("write rotation");
+            let opened = library.open(file.path()).expect("open rotated page");
             let page = opened.pages[0];
             assert_eq!((page.width, page.height), (PAGE_H, PAGE_W));
 
@@ -690,7 +707,6 @@ mod tests {
                 "rotation flag {rotation} must preserve the requested display size"
             );
         }
-        let _ = std::fs::remove_file(path);
     }
 
     /// Without eviction, every rendered page would keep its decoded layers for
@@ -701,7 +717,7 @@ mod tests {
         const PAGES: usize = 10;
         const BUDGET: usize = 64 * 1024;
 
-        let (library, path) = sample_with_budget(PAGES, BUDGET);
+        let (library, _info, _file) = sample_with_budget(PAGES, BUDGET);
 
         let mut unbounded = 0usize;
         for index in 0..PAGES {
@@ -723,20 +739,21 @@ mod tests {
             unbounded > BUDGET,
             "test is vacuous: {PAGES} pages only decode to {unbounded} bytes, under the budget"
         );
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
-    fn oversized_requests_are_clamped_in_aspect() {
+    fn clamps_render_sizes() {
+        assert_eq!(clamp_render_size(1700, 2200), (1700, 2200));
+        assert_eq!(clamp_render_size(0, 0), (1, 1));
+
         let (w, h) = clamp_render_size(200_000, 100_000);
         assert!((w as u64) * (h as u64) <= MAX_RENDER_PIXELS);
         assert!(w <= MAX_RENDER_DIMENSION && h <= MAX_RENDER_DIMENSION);
         // 2:1 going in, 2:1 coming out.
         assert!(((w as f64 / h as f64) - 2.0).abs() < 0.01);
-    }
 
-    #[test]
-    fn modest_requests_pass_through_untouched() {
-        assert_eq!(clamp_render_size(1700, 2200), (1700, 2200));
+        let (w, h) = clamp_render_size(50_000, 100);
+        assert_eq!(w, MAX_RENDER_DIMENSION);
+        assert!(h >= 1);
     }
 }
