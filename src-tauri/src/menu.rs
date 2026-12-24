@@ -1,10 +1,12 @@
 //! The native application menu.
 //!
-//! Every custom item emits its id to the frontend as an `menu` event; the
+//! Every custom item emits its id to the frontend as a `menu` event; the
 //! accelerators listed here are the app's canonical shortcuts, so the webview
 //! deliberately leaves these key combinations alone.
 
-use tauri::menu::{AboutMetadataBuilder, Menu, MenuItemBuilder, SubmenuBuilder};
+#[cfg(target_os = "macos")]
+use tauri::menu::AboutMetadataBuilder;
+use tauri::menu::{Menu, MenuItemBuilder, SubmenuBuilder};
 use tauri::{AppHandle, Runtime};
 
 pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
@@ -74,9 +76,6 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             .build()?;
         menu = menu.item(&window);
     }
-
-    #[cfg(not(target_os = "macos"))]
-    let _ = AboutMetadataBuilder::new();
 
     menu.build()
 }

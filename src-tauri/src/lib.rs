@@ -27,9 +27,9 @@ where
 }
 
 #[tauri::command]
-async fn open_document(path: String, library: State<'_, Library>) -> Result<DocumentInfo, String> {
+async fn open_document(path: PathBuf, library: State<'_, Library>) -> Result<DocumentInfo, String> {
     let library = library.inner().clone();
-    blocking(move || library.open(&PathBuf::from(path))).await
+    blocking(move || library.open(&path)).await
 }
 
 /// Returns raw PNG bytes; Tauri hands them to the frontend as an `ArrayBuffer`
@@ -59,7 +59,7 @@ pub fn run() {
         .menu(menu::build)
         .on_menu_event(|app, event| {
             // The menu owns the app's shortcuts; the webview just reacts.
-            let _ = app.emit("menu", event.id().0.clone());
+            let _ = app.emit("menu", event.id().as_ref());
         })
         .manage(Library::default())
         .manage(PendingOpen::default())
