@@ -11,8 +11,13 @@
   --surface-active: rgba(0, 0, 0, 0.125);
   --accent: #4f46e5;
   --accent-fg: #fff;
+  --veil: rgba(228, 228, 233, 0.8);
+  --error-bg: #b3261e;
+  --error-fg: #fff;
   --sheet-shadow: 0 1px 2px rgba(0, 0, 0, 0.12), 0 8px 28px rgba(0, 0, 0, 0.18);
   --radius: 7px;
+  --toolbar-h: 46px;
+  --page-gap: 20px;
 
   color-scheme: light dark;
 }
@@ -29,6 +34,7 @@
     --surface-active: rgba(255, 255, 255, 0.16);
     --accent: #7c78f5;
     --accent-fg: #12121a;
+    --veil: rgba(21, 21, 23, 0.8);
     --sheet-shadow: 0 1px 2px rgba(0, 0, 0, 0.5), 0 10px 32px rgba(0, 0, 0, 0.55);
   }
 }
@@ -75,7 +81,7 @@ body {
   display: flex;
   align-items: center;
   gap: 12px;
-  height: 46px;
+  height: var(--toolbar-h);
   padding: 0 10px;
   background: var(--chrome);
   border-bottom: 1px solid var(--chrome-edge);
@@ -133,10 +139,7 @@ body {
 .btn:hover:not(:disabled) { background: var(--surface-hover); }
 .btn:active:not(:disabled) { background: var(--surface-active); }
 
-.btn:disabled {
-  opacity: 0.32;
-  cursor: default;
-}
+.btn:disabled { opacity: 0.32; }
 
 .btn:focus-visible {
   outline: 2px solid var(--accent);
@@ -219,7 +222,6 @@ body {
 .loading {
   position: relative;
   height: 0;
-  overflow: visible;
   z-index: 3;
 }
 
@@ -257,8 +259,8 @@ body {
 .doc {
   display: flex;
   flex-direction: column;
-  gap: 20px;
-  padding: 20px;
+  gap: var(--page-gap);
+  padding: var(--page-gap);
   width: fit-content;
   min-width: 100%;
   margin: auto;
@@ -332,10 +334,10 @@ body {
 
 .drop-veil {
   position: fixed;
-  inset: 46px 0 0;
+  inset: var(--toolbar-h) 0 0;
   display: none;
   place-items: center;
-  background: color-mix(in srgb, var(--stage) 80%, transparent);
+  background: var(--veil);
   backdrop-filter: blur(2px);
   z-index: 4;
 }
@@ -358,8 +360,8 @@ body {
   max-width: min(560px, calc(100vw - 40px));
   padding: 9px 14px;
   border-radius: 9px;
-  background: #b3261e;
-  color: #fff;
+  background: var(--error-bg);
+  color: var(--error-fg);
   font-size: 12px;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.3);
   z-index: 5;

@@ -64,8 +64,8 @@ export function resolveScale(
 export function pageBox(page: PageSize, scale: number) {
   const actual = actualSize(page);
   return {
-    width: Math.round(actual.width * scale),
-    height: Math.round(actual.height * scale),
+    width: Math.max(1, Math.round(actual.width * scale)),
+    height: Math.max(1, Math.round(actual.height * scale)),
   };
 }
 

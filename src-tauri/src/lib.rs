@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use tauri::ipc::Response;
-use tauri::{Emitter, Manager, RunEvent, State};
+use tauri::window::Color;
+use tauri::{Emitter, Manager, RunEvent, State, Theme};
 
 use document::{DocumentInfo, Library};
 
@@ -69,6 +70,14 @@ pub fn run() {
             take_pending_open
         ])
         .setup(|app| {
+            // Match `--stage` in styles.css before the webview paints to avoid a theme flash.
+            if let Some(window) = app.get_webview_window("main") {
+                let bg = match window.theme() {
+                    Ok(Theme::Dark) => Color(0x15, 0x15, 0x17, 0xff),
+                    _ => Color(0xe4, 0xe4, 0xe9, 0xff),
+                };
+                let _ = window.set_background_color(Some(bg));
+            }
             if let Some(path) = std::env::args_os().nth(1) {
                 remember(app.handle(), path.to_string_lossy().into_owned());
             }
