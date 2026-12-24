@@ -13,11 +13,13 @@
 //!   resolution there is no further detail to recover, so deep zoom costs the
 //!   viewer no extra memory — the image is simply scaled up for display.
 
+use std::fmt;
+use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use djvu_rs::djvu_document::DjVuDocument;
-use djvu_rs::djvu_render::{render_pixmap_with_limits, RenderOptions};
+use djvu_rs::djvu_render::{render_pixmap, RenderOptions};
 use djvu_rs::{Pixmap, Rotation};
 use serde::Serialize;
 
@@ -136,14 +138,13 @@ impl Library {
 
         // The decoder applies page rotation after rendering. Requests arrive
         // in display space, so quarter turns need pre-rotation dimensions.
-        let (width, height) = match page.rotation() {
-            Rotation::Cw90 | Rotation::Ccw90 => (height, width),
-            _ => (width, height),
+        let (width, height) = orient(page.rotation(), width, height);
+        let opts = RenderOptions {
+            width,
+            height,
+            ..Default::default()
         };
-
-        let mut opts = RenderOptions::fit_to_width(page, width);
-        opts.height = height;
-        let pixmap = render_pixmap_with_limits(page, &opts, page.resource_limits())
+        let pixmap = render_pixmap(page, &opts)
             .map_err(|e| format!("Page {} could not be rendered: {e}", index + 1))?;
 
         // Drop the least-recently-rendered pages' decode caches. The page just
@@ -161,17 +162,21 @@ impl Library {
     }
 }
 
+/// Swap dimensions for quarter-turn rotations (self-inverse).
+fn orient(rotation: Rotation, width: u32, height: u32) -> (u32, u32) {
+    match rotation {
+        Rotation::Cw90 | Rotation::Ccw90 => (height, width),
+        _ => (width, height),
+    }
+}
+
 /// A page's size in display space, i.e. after its own declared rotation.
 fn measure(doc: &DjVuDocument, index: usize) -> Result<PageSize, String> {
     let page = doc
         .page(index)
         .map_err(|e| format!("Page {} could not be read: {e}", index + 1))?;
 
-    let (w, h) = (page.width() as u32, page.height() as u32);
-    let (width, height) = match page.rotation() {
-        Rotation::Cw90 | Rotation::Ccw90 => (h, w),
-        _ => (w, h),
-    };
+    let (width, height) = orient(page.rotation(), page.width() as u32, page.height() as u32);
     Ok(PageSize {
         width: width.max(1),
         height: height.max(1),
@@ -237,7 +242,7 @@ fn encode_png(pixmap: &Pixmap) -> Result<Vec<u8>, String> {
                     dst.copy_from_slice(&px[..3]);
                 }
             }
-            std::io::Write::write_all(&mut stream, &row).map_err(|e| e.to_string())?;
+            stream.write_all(&row).map_err(png_err)?;
         }
         stream.finish().map_err(png_err)?;
     }
@@ -246,7 +251,7 @@ fn encode_png(pixmap: &Pixmap) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn png_err(e: png::EncodingError) -> String {
+fn png_err(e: impl fmt::Display) -> String {
     format!("Could not encode the page: {e}")
 }
 
