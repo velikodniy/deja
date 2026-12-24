@@ -100,7 +100,7 @@ impl Library {
         // in one pass, resolving indirect sibling files relative to `path`.
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
         let doc = DjVuDocument::parse_from_dir(source, dir)
-            .map_err(|e| format!("This does not look like a DjVu document: {e}"))?;
+            .map_err(|e| format!("Could not open this document: {e}"))?;
 
         // The pages own their chunk bytes now, so the file buffers can go.
         drop(normalized);
@@ -509,6 +509,22 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_file(&self.0);
         }
+    }
+
+    #[test]
+    fn missing_indirect_page_reports_the_component_name() {
+        // One external page: zero size, page flag, then the NUL-terminated ID.
+        let name = format!("deja-missing-{}.djvu", std::process::id());
+        let metadata = format!("\0\0\0\x01{name}\0");
+        let mut data = vec![0, 0, 1];
+        data.extend(bzz_encode::bzz_encode(metadata.as_bytes()));
+        let dirm = Chunk::Leaf { id: *b"DIRM", data };
+        let bytes = iff::partial_emit(*b"DJVM", &[iff::EmitPart::Chunk(&dirm)]).expect("index");
+        let file = TempFile::write(&bytes);
+        let Err(error) = Library::default().open(file.path()) else {
+            panic!("opened an index with a missing page");
+        };
+        assert!(error.contains(&name), "{error}");
     }
 
     /// Write a small multi-page document to a temp file and open it.
