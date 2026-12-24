@@ -9,6 +9,12 @@ Download a disk image (`.dmg`) or zipped app from
 Both include a universal macOS app for Apple Silicon and Intel.
 Open the disk image and drag Deja into Applications, or unzip the app and move it there.
 
+Or install the universal app with Homebrew:
+
+```sh
+brew install --cask velikodniy/tap/deja
+```
+
 Release builds are currently unsigned and not notarized, so macOS Gatekeeper may
 block opening them. Only override the warning in System Settings → Privacy & Security
 if you trust the downloaded build.
@@ -75,6 +81,16 @@ git push origin v0.1.0
 The workflow can also be run manually from GitHub Actions to verify a build
 without publishing a release, even when targeting an existing tag. Download those
 binaries from the run's `macos-universal` artifact.
+
+After successful publication, `notify-tap` sends a `deja-release` dispatch to
+`velikodniy/homebrew-tap`. Failed publication and manual build-only runs do not
+notify. Deploy the tap's `update-deja.yml` receiver to its default branch before
+enabling this producer. Set the upstream repository secret `TAP_REPO_TOKEN` to a
+fine-grained PAT authorized for that tap with Contents read/write and Metadata
+read access, using GitHub's secret UI or secure input to
+`gh secret set TAP_REPO_TOKEN --repo velikodniy/deja`. Do not reuse a local CLI
+token. A missing secret fails notification without undoing the published release;
+the tap's daily and manual checks remain available.
 
 Signing and notarization are not configured; the workflow does not require Apple
 developer credentials.

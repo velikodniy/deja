@@ -77,3 +77,16 @@ jobs:
           body: Universal macOS binaries for Apple Silicon and Intel. These builds are unsigned and not notarized.
           files: release/*
           fail_on_unmatched_files: true
+
+  notify-tap:
+    name: Notify Homebrew Tap
+    needs: publish
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Trigger tap update
+        uses: peter-evans/repository-dispatch@v4.0.1
+        with:
+          token: ${{ secrets.TAP_REPO_TOKEN }}
+          repository: velikodniy/homebrew-tap
+          event-type: deja-release
+          client-payload: '{"tag": "${{ github.ref_name }}"}'
