@@ -7,7 +7,11 @@ import { openDocument, takePendingOpen, type DocumentInfo } from "./api";
 import { PageView, type ZoomAnchor } from "./pageview";
 import { clamp, formatScale, MAX_SCALE, MIN_SCALE, resolveScale, step, type Zoom } from "./zoom";
 
-const el = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+function el<T extends HTMLElement = HTMLElement>(id: string): T {
+  const node = document.getElementById(id);
+  if (!node) throw new Error(`Missing element #${id}`);
+  return node as T;
+}
 
 const ui = {
   app: el("app"),
@@ -104,7 +108,7 @@ const zoomBy = (dir: 1 | -1) => setZoom({ kind: "scale", value: step(scale, dir)
 
 // ── Commands, shared by the menu, the toolbar and the keyboard ──────────────
 
-const commands: Record<string, () => void> = {
+const commands = {
   open: () => void pickFile(),
   "zoom-in": () => zoomBy(1),
   "zoom-out": () => zoomBy(-1),
@@ -116,12 +120,19 @@ const commands: Record<string, () => void> = {
   "first-page": () => view.scrollToPage(0),
   "last-page": () => view.scrollToPage(view.pageCount - 1),
   "goto-page": () => ui.pageInput.focus(),
-};
+} satisfies Record<string, () => void>;
 
-const run = (id: string) => {
+type Command = keyof typeof commands;
+
+function isCommand(id: string): id is Command {
+  return Object.hasOwn(commands, id);
+}
+
+function run(id: string) {
+  if (!isCommand(id)) return;
   if (id !== "open" && !info) return;
-  commands[id]?.();
-};
+  commands[id]();
+}
 
 // ── UI sync ─────────────────────────────────────────────────────────────────
 
@@ -177,15 +188,10 @@ function dismissError() {
 
 // ── Events ──────────────────────────────────────────────────────────────────
 
-el("open").addEventListener("click", () => run("open"));
-el("open-empty").addEventListener("click", () => run("open"));
-ui.prev.addEventListener("click", () => run("previous-page"));
-ui.next.addEventListener("click", () => run("next-page"));
-el("zoom-in").addEventListener("click", () => run("zoom-in"));
-el("zoom-out").addEventListener("click", () => run("zoom-out"));
-ui.zoomLevel.addEventListener("click", () => run("zoom-actual"));
-ui.fitWidth.addEventListener("click", () => run("fit-width"));
-ui.fitPage.addEventListener("click", () => run("fit-page"));
+ui.app.addEventListener("click", (event) => {
+  const button = (event.target as Element | null)?.closest<HTMLButtonElement>("button[data-cmd]");
+  if (button && !button.disabled && button.dataset.cmd) run(button.dataset.cmd);
+});
 
 // The native menu owns every ⌘-shortcut; here we only react to what it emits.
 void listen<string>("menu", (event) => run(event.payload));
@@ -195,13 +201,10 @@ ui.pageInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter") {
     const wanted = Number.parseInt(ui.pageInput.value, 10);
     if (Number.isFinite(wanted)) view.scrollToPage(wanted - 1);
-    ui.pageInput.blur();
     ui.stage.focus();
   } else if (event.key === "Escape") {
-    ui.pageInput.blur();
     ui.stage.focus();
   }
-  event.stopPropagation();
 });
 ui.pageInput.addEventListener("blur", () => syncPager(view.currentPage));
 
@@ -305,5 +308,3 @@ void listen("open-file", () => void claimPendingOpen())
   .catch(reportError);
 
 if (navigator.userAgent.includes("Mac OS X")) ui.app.dataset.platform = "macos";
-
-syncZoom();

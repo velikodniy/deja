@@ -30,11 +30,11 @@
     <div id="app" data-state="empty">
       <header class="toolbar" data-tauri-drag-region>
         <div class="toolbar__side">
-          <button id="open" class="btn" title="Open a document (⌘O)" aria-label="Open a document">
+          <button id="open" type="button" data-cmd="open" class="btn" title="Open a document (⌘O)" aria-label="Open a document">
             <svg class="icon"><use href="#i-open" /></svg>
           </button>
           <div class="group doc-only">
-            <button id="prev" class="btn" title="Previous page (⌘←)" aria-label="Previous page">
+            <button id="prev" type="button" data-cmd="previous-page" class="btn" title="Previous page (⌘←)" aria-label="Previous page">
               <svg class="icon"><use href="#i-prev" /></svg>
             </button>
             <div class="pager">
@@ -42,7 +42,7 @@
                      autocomplete="off" spellcheck="false" aria-label="Page number" />
               <span class="pager__total">/&nbsp;<span id="page-count">0</span></span>
             </div>
-            <button id="next" class="btn" title="Next page (⌘→)" aria-label="Next page">
+            <button id="next" type="button" data-cmd="next-page" class="btn" title="Next page (⌘→)" aria-label="Next page">
               <svg class="icon"><use href="#i-next" /></svg>
             </button>
           </div>
@@ -52,19 +52,19 @@
 
         <div class="toolbar__side toolbar__side--end doc-only">
           <div class="group">
-            <button id="zoom-out" class="btn" title="Zoom out (⌘−)" aria-label="Zoom out">
+            <button id="zoom-out" type="button" data-cmd="zoom-out" class="btn" title="Zoom out (⌘−)" aria-label="Zoom out">
               <svg class="icon"><use href="#i-minus" /></svg>
             </button>
-            <button id="zoom-level" class="btn btn--text" title="Actual size (⌘0)">100%</button>
-            <button id="zoom-in" class="btn" title="Zoom in (⌘+)" aria-label="Zoom in">
+            <button id="zoom-level" type="button" data-cmd="zoom-actual" class="btn btn--text" title="Actual size (⌘0)">100%</button>
+            <button id="zoom-in" type="button" data-cmd="zoom-in" class="btn" title="Zoom in (⌘+)" aria-label="Zoom in">
               <svg class="icon"><use href="#i-plus" /></svg>
             </button>
           </div>
           <div class="group">
-            <button id="fit-width" class="btn" title="Fit width (⌘1)" aria-label="Fit width">
+            <button id="fit-width" type="button" data-cmd="fit-width" class="btn" title="Fit width (⌘1)" aria-label="Fit width">
               <svg class="icon"><use href="#i-fit-width" /></svg>
             </button>
-            <button id="fit-page" class="btn" title="Fit page (⌘2)" aria-label="Fit page">
+            <button id="fit-page" type="button" data-cmd="fit-page" class="btn" title="Fit page (⌘2)" aria-label="Fit page">
               <svg class="icon"><use href="#i-fit-page" /></svg>
             </button>
           </div>
@@ -78,7 +78,7 @@
           <svg class="empty__icon"><use href="#i-doc" /></svg>
           <p class="empty__title">No document open</p>
           <p class="empty__hint">Drop a <code>.djvu</code> file here, or</p>
-          <button id="open-empty" class="btn btn--primary">Choose a file…</button>
+          <button id="open-empty" type="button" data-cmd="open" class="btn btn--primary">Choose a file…</button>
         </div>
         <div class="doc" id="doc"></div>
       </main>
