@@ -493,11 +493,20 @@ mod tests {
     impl TempFile {
         fn write(bytes: &[u8]) -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir()
-                .join(format!("deja-test-{}-{n}.djvu", std::process::id()));
-            std::fs::write(&path, bytes).expect("write temp djvu");
-            TempFile(path)
+            loop {
+                let n = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("deja-test-{}-{n}.djvu", std::process::id()));
+                match std::fs::File::create_new(&path) {
+                    Ok(mut file) => {
+                        let temp = TempFile(path);
+                        file.write_all(bytes).expect("write temp djvu");
+                        return temp;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("create temp djvu: {e}"),
+                }
+            }
         }
 
         fn path(&self) -> &Path {
@@ -616,34 +625,15 @@ mod tests {
     /// Build a bundled DJVM with two distinct shared symbol dictionaries so a
     /// colliding dictionary lookup visibly corrupts one pair of pages.
     fn build_two_dict_bundle() -> Vec<u8> {
-        let bundles: Vec<_> = [5, 9]
-            .into_iter()
-            .map(|symbol_width| {
-                let mut page = Pixmap::white(PAGE_W, PAGE_H);
-                for y in 40..52 {
-                    for x in 40..40 + symbol_width {
-                        page.set_rgb(x, y, 0, 0, 0);
-                    }
-                }
-                encode_djvm_layered_shared(
-                    &[page.clone(), page],
-                    EncodeQuality::Quality,
-                    DPI,
-                    None,
-                    2,
-                )
-                .expect("encode shared symbols")
-            })
-            .collect();
-
         let mut writer = djvu_rs::djvm::DjvmStreamWriter::new(
             Vec::new(),
             djvu_rs::djvm::DjvmSpool::Memory,
         )
         .expect("bundle writer");
 
-        for (bundle_index, bundle) in bundles.iter().enumerate() {
-            let file = iff::parse(bundle).expect("parse symbol bundle");
+        for (bundle_index, symbol_width) in [5, 9].into_iter().enumerate() {
+            let bundle = symbol_bundle(symbol_width);
+            let file = iff::parse(&bundle).expect("parse symbol bundle");
             let Chunk::Form { children, .. } = file.root else {
                 unreachable!()
             };
@@ -680,6 +670,17 @@ mod tests {
         writer.finish().expect("finish bundle")
     }
 
+    fn symbol_bundle(symbol_width: u32) -> Vec<u8> {
+        let mut page = Pixmap::white(PAGE_W, PAGE_H);
+        for y in 40..52 {
+            for x in 40..40 + symbol_width {
+                page.set_rgb(x, y, 0, 0, 0);
+            }
+        }
+        encode_djvm_layered_shared(&[page.clone(), page], EncodeQuality::Quality, DPI, None, 2)
+            .expect("encode shared symbols")
+    }
+
     /// Replace every component ID with distinct non-UTF-8 bytes that collapse
     /// to identical text under lossy UTF-8 decoding.
     fn rewrite_bundle_ids_to_colliding_legacy(bytes: &[u8]) -> Vec<u8> {
@@ -688,37 +689,14 @@ mod tests {
             panic!("expected bundled document");
         };
 
-        let mut replacements = BTreeMap::new();
-        let mut count = 0usize;
-        for chunk in children.iter_mut() {
-            let Chunk::Leaf { id, data } = chunk else {
-                continue;
-            };
-            if id != b"DIRM" {
-                continue;
-            }
-            count = u16::from_be_bytes([data[1], data[2]]) as usize;
-            let meta_start = 3 + count * 4;
-            let mut meta = bzz::bzz_decode(&data[meta_start..]).expect("decode directory");
-            let flags = meta[count * 3..count * 4].to_vec();
-            let mut pos = count * 4;
-            for (index, flag) in flags.into_iter().enumerate() {
-                let end = pos + meta[pos..].iter().position(|&b| b == 0).expect("id");
-                let original = meta[pos..end].to_vec();
-                let mut legacy = vec![b'x'; original.len()];
-                legacy[0] = 0x80 + index as u8;
-                meta[pos..end].copy_from_slice(&legacy);
-                replacements.insert(original, legacy);
-                pos = end + 1;
-                for mask in [0x80, 0x40] {
-                    if flag & mask != 0 {
-                        pos += meta[pos..].iter().position(|&b| b == 0).expect("name/title") + 1;
-                    }
-                }
-            }
-            data.truncate(meta_start);
-            data.extend(bzz_encode::bzz_encode(&meta));
-        }
+        let directory = children
+            .iter_mut()
+            .find_map(|chunk| match chunk {
+                Chunk::Leaf { id, data } if id == b"DIRM" => Some(data),
+                _ => None,
+            })
+            .expect("bundled directory");
+        let (count, replacements) = replace_directory_ids(directory);
 
         let mut dictionary_ids = std::collections::BTreeSet::new();
         for chunk in children.iter_mut() {
@@ -742,6 +720,30 @@ mod tests {
         let mut out = iff::emit(&file);
         patch_bundled_dirm_offsets(&mut out, count);
         out
+    }
+
+    fn replace_directory_ids(data: &mut Vec<u8>) -> (usize, BTreeMap<Vec<u8>, Vec<u8>>) {
+        let count = u16::from_be_bytes([data[1], data[2]]) as usize;
+        let meta_start = 3 + count * 4;
+        let mut meta = bzz::bzz_decode(&data[meta_start..]).expect("decode directory");
+        let mut replacements = BTreeMap::new();
+        let mut pos = count * 4;
+        for index in 0..count {
+            let start = pos;
+            let original = read_cstr(&meta, &mut pos).expect("id").to_vec();
+            let mut legacy = vec![b'x'; original.len()];
+            legacy[0] = 0x80 + index as u8;
+            meta[start..pos - 1].copy_from_slice(&legacy);
+            replacements.insert(original, legacy);
+            for mask in [0x80, 0x40] {
+                if meta[count * 3 + index] & mask != 0 {
+                    read_cstr(&meta, &mut pos).expect("name/title");
+                }
+            }
+        }
+        data.truncate(meta_start);
+        data.extend(bzz_encode::bzz_encode(&meta));
+        (count, replacements)
     }
 
     #[test]
