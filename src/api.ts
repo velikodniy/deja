@@ -8,6 +8,7 @@ export interface PageSize {
 }
 
 export interface DocumentInfo {
+  id: number;
   name: string;
   /** Every page's size, so the viewer can lay out the full scroll immediately. */
   pages: PageSize[];
@@ -25,22 +26,30 @@ export const openDocument = (path: string) =>
  * straight would stringify it into `"137,80,78,..."` — a file that is not a
  * PNG — so it is rebuilt into real bytes here instead.
  */
-function toBytes(payload: ArrayBuffer | Uint8Array | number[]): BlobPart {
+function toBytes(
+  payload: ArrayBuffer | Uint8Array | number[],
+): ArrayBuffer | Uint8Array<ArrayBuffer> {
   return payload instanceof ArrayBuffer ? payload : new Uint8Array(payload);
 }
 
-/** Renders a page and hands back PNG bytes, already wrapped as a blob. */
+/**
+ * Renders a page and hands back PNG bytes as a blob, or `null` if the document
+ * changed before the backend started decoding.
+ */
 export async function renderPage(
+  docId: number,
   index: number,
   width: number,
   height: number,
-): Promise<Blob> {
+): Promise<Blob | null> {
   const payload = await invoke<ArrayBuffer | Uint8Array | number[]>("render_page", {
+    docId,
     index,
     width,
     height,
   });
-  return new Blob([toBytes(payload)], { type: "image/png" });
+  const bytes = toBytes(payload);
+  return bytes.byteLength === 0 ? null : new Blob([bytes], { type: "image/png" });
 }
 
 /** A file the OS asked us to open; null once claimed. */

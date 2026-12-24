@@ -45,11 +45,13 @@ export class PageView {
 
   private readonly visible = new Set<number>();
   private readonly rendered = new Map<number, { url: string; generation: number }>();
-  private readonly inFlight = new Set<number>();
+  /** Maps page index to its active render request ID so stale completions cannot clear newer work. */
+  private readonly inFlight = new Map<number, number>();
   private queue: number[] = [];
 
   /** Bumped whenever existing images stop being valid, so late replies are dropped. */
   private generation = 0;
+  private nextRequestId = 0;
   private observer: IntersectionObserver;
   private scrollFrame = 0;
   /** Pages are only watched once they have a real size — see `setScale`. */
@@ -100,6 +102,8 @@ export class PageView {
     for (const index of [...this.rendered.keys()]) this.release(index);
     this.observer.disconnect();
     this.visible.clear();
+    this.inFlight.clear();
+    this.hooks.onBusyChange(false);
     this.queue = [];
     this.current = 0;
     this.info = info;
@@ -120,6 +124,7 @@ export class PageView {
 
     this.docEl.replaceChildren(...this.sheets);
     this.watching = false;
+    this.stage.scrollLeft = 0;
     this.stage.scrollTop = 0;
   }
 
@@ -238,18 +243,20 @@ export class PageView {
   }
 
   private async render(index: number) {
-    const page = this.info?.pages[index];
-    if (!page) return;
+    const info = this.info;
+    const page = info?.pages[index];
+    if (!info || !page) return;
 
     const token = this.generation;
-    this.inFlight.add(index);
+    const requestId = ++this.nextRequestId;
+    this.inFlight.set(index, requestId);
     this.hooks.onBusyChange(true);
 
     try {
       const box = pageBox(page, this.scale);
       const size = renderSize(page, box.width, window.devicePixelRatio || 1);
-      const blob = await renderPage(index, size.width, size.height);
-      if (token !== this.generation || !this.visible.has(index)) return;
+      const blob = await renderPage(info.id, index, size.width, size.height);
+      if (!blob || token !== this.generation || !this.visible.has(index)) return;
 
       const url = URL.createObjectURL(blob);
       const previous = this.rendered.get(index);
@@ -263,7 +270,9 @@ export class PageView {
         this.hooks.onError(typeof error === "string" ? error : String(error));
       }
     } finally {
-      this.inFlight.delete(index);
+      if (this.inFlight.get(index) === requestId) {
+        this.inFlight.delete(index);
+      }
       this.hooks.onBusyChange(this.inFlight.size > 0);
       // Invalidated requests were excluded from the replacement queue while
       // in flight. Requeue them now, without automatically retrying failures

@@ -32,18 +32,19 @@ async fn open_document(path: PathBuf, library: State<'_, Library>) -> Result<Doc
     blocking(move || library.open(&path)).await
 }
 
-/// Returns raw PNG bytes; Tauri hands them to the frontend as an `ArrayBuffer`
-/// without a base64 round-trip.
+/// Returns raw PNG bytes, or an empty body if `doc_id` was already superseded;
+/// Tauri hands them to the frontend as an `ArrayBuffer` without a base64 round-trip.
 #[tauri::command]
 async fn render_page(
+    doc_id: u64,
     index: usize,
     width: u32,
     height: u32,
     library: State<'_, Library>,
 ) -> Result<Response, String> {
     let library = library.inner().clone();
-    let png = blocking(move || library.render(index, width, height)).await?;
-    Ok(Response::new(png))
+    let png = blocking(move || library.render(doc_id, index, width, height)).await?;
+    Ok(Response::new(png.unwrap_or_default()))
 }
 
 /// Claimed once by the UI at startup; later requests arrive as `open-file` events.

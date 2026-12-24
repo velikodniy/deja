@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use djvu_rs::djvu_document::DjVuDocument;
@@ -44,6 +45,8 @@ const MAX_RENDER_DIMENSION: u32 = 12_000;
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct DocumentInfo {
+    /// Monotonic identifier for this open document, used to drop stale renders.
+    pub id: u64,
     pub name: String,
     pub pages: Vec<PageSize>,
 }
@@ -59,6 +62,7 @@ pub struct PageSize {
 }
 
 struct OpenDocument {
+    id: u64,
     doc: DjVuDocument,
 }
 
@@ -66,6 +70,7 @@ struct OpenDocument {
 #[derive(Clone)]
 pub struct Library {
     open: Arc<Mutex<Option<OpenDocument>>>,
+    next_id: Arc<AtomicU64>,
     /// Ceiling for retained decode caches; only tests vary it.
     budget: usize,
 }
@@ -80,6 +85,7 @@ impl Library {
     fn with_budget(budget: usize) -> Self {
         Library {
             open: Arc::new(Mutex::new(None)),
+            next_id: Arc::new(AtomicU64::new(1)),
             budget,
         }
     }
@@ -114,27 +120,47 @@ impl Library {
             .map(|index| measure(&doc, index))
             .collect::<Result<Vec<_>, _>>()?;
 
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+
         // Replacing the document wholesale recovers from an earlier decode panic.
         let mut guard = self.open.lock().unwrap_or_else(|e| {
             self.open.clear_poison();
             e.into_inner()
         });
-        *guard = Some(OpenDocument { doc });
+        *guard = Some(OpenDocument { id, doc });
 
-        Ok(DocumentInfo { name, pages })
+        Ok(DocumentInfo { id, name, pages })
     }
 
     /// Render one page at `width × height` device pixels and encode it as PNG.
-    pub fn render(&self, index: usize, width: u32, height: u32) -> Result<Vec<u8>, String> {
-        let pixmap = self.decode(index, width, height)?;
-        encode_png(&pixmap)
+    /// Returns `Ok(None)` without decoding when `doc_id` refers to a superseded document.
+    pub fn render(
+        &self,
+        doc_id: u64,
+        index: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(pixmap) = self.decode(doc_id, index, width, height)? else {
+            return Ok(None);
+        };
+        encode_png(&pixmap).map(Some)
     }
 
-    fn decode(&self, index: usize, width: u32, height: u32) -> Result<Pixmap, String> {
+    fn decode(
+        &self,
+        doc_id: u64,
+        index: usize,
+        width: u32,
+        height: u32,
+    ) -> Result<Option<Pixmap>, String> {
         let (width, height) = clamp_render_size(width, height);
 
         let mut guard = self.lock()?;
         let open = guard.as_mut().ok_or("No document is open.")?;
+        if open.id != doc_id {
+            return Ok(None);
+        }
 
         let page = open
             .doc
@@ -157,7 +183,7 @@ impl Library {
         // makes that a guarantee rather than a consequence of the LRU order.
         open.doc.enforce_cache_budget(self.budget, &[index]);
 
-        Ok(pixmap)
+        Ok(Some(pixmap))
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Option<OpenDocument>>, String> {
@@ -520,10 +546,20 @@ mod tests {
             assert_eq!(size.dpi, DPI);
         }
 
-        let png = library.render(1, PAGE_W, PAGE_H).expect("render");
+        let png = library
+            .render(info.id, 1, PAGE_W, PAGE_H)
+            .expect("render")
+            .expect("current document must render");
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "expected a PNG signature");
         assert!(png.len() > 100);
-        assert!(library.render(9, 100, 100).is_err(), "page past the end must fail");
+        assert!(
+            library.render(info.id + 1, 0, PAGE_W, PAGE_H).expect("stale check").is_none(),
+            "stale document ID must skip decoding"
+        );
+        assert!(
+            library.render(info.id, 9, 100, 100).is_err(),
+            "page past the end must fail"
+        );
     }
 
     #[test]
@@ -534,7 +570,12 @@ mod tests {
         let library = Library::default();
         let info = library.open(file.path()).expect("open original");
         let expected: Vec<_> = (0..info.pages.len())
-            .map(|index| library.render(index, PAGE_W, PAGE_H).expect("original page"))
+            .map(|index| {
+                library
+                    .render(info.id, index, PAGE_W, PAGE_H)
+                    .expect("original page")
+                    .expect("current doc")
+            })
             .collect();
 
         let legacy_bytes = rewrite_bundle_ids_to_colliding_legacy(&original_bytes);
@@ -544,7 +585,10 @@ mod tests {
         assert_eq!(info.pages.len(), expected.len());
         for (index, expected_png) in expected.iter().enumerate() {
             assert_eq!(
-                &library.render(index, PAGE_W, PAGE_H).expect("legacy page"),
+                &library
+                    .render(info.id, index, PAGE_W, PAGE_H)
+                    .expect("legacy page")
+                    .expect("current doc"),
                 expected_png,
                 "legacy dictionary lookup changed page {index}"
             );
@@ -699,7 +743,10 @@ mod tests {
             assert_eq!((page.width, page.height), (PAGE_H, PAGE_W));
 
             let (width, height) = (page.width / 2, page.height / 2);
-            let png = library.render(0, width, height).expect("render rotated page");
+            let png = library
+                .render(opened.id, 0, width, height)
+                .expect("render rotated page")
+                .expect("current doc");
             let reader = png::Decoder::new(png.as_slice()).read_info().expect("read PNG");
             assert_eq!(
                 (reader.info().width, reader.info().height),
@@ -717,11 +764,14 @@ mod tests {
         const PAGES: usize = 10;
         const BUDGET: usize = 64 * 1024;
 
-        let (library, _info, _file) = sample_with_budget(PAGES, BUDGET);
+        let (library, info, _file) = sample_with_budget(PAGES, BUDGET);
 
         let mut unbounded = 0usize;
         for index in 0..PAGES {
-            library.render(index, PAGE_W, PAGE_H).expect("render");
+            library
+                .render(info.id, index, PAGE_W, PAGE_H)
+                .expect("render")
+                .expect("current doc");
             let guard = library.lock().expect("lock");
             let open = guard.as_ref().expect("open");
             // The page just rendered is protected, so the budget can be
