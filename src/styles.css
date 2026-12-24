@@ -190,7 +190,7 @@ body {
 }
 
 .pager__input {
-  width: 3ch;
+  min-width: 2ch;
   padding: 2px 0;
   border: 0;
   border-radius: 4px;

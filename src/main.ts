@@ -31,7 +31,10 @@ let scale = 1;
 
 const view = new PageView(ui.stage, ui.doc, {
   onCurrentChange: syncPager,
-  onBusyChange: setBusy,
+  onBusyChange: (busy) => {
+    rendering = busy;
+    syncBusy();
+  },
   onError: reportError,
 });
 
@@ -43,12 +46,16 @@ let loadQueue = Promise.resolve();
 
 function load(path: string): Promise<void> {
   loadQueue = loadQueue.then(async () => {
+    opening = true;
+    syncBusy();
     try {
       const opened = await openDocument(path);
       info = opened;
       ui.app.dataset.state = "ready";
       ui.docName.textContent = opened.name;
-      ui.pageCount.textContent = String(opened.pages.length);
+      const total = String(opened.pages.length);
+      ui.pageCount.textContent = total;
+      ui.pageInput.style.width = `${Math.max(2, total.length)}ch`;
       void getCurrentWindow().setTitle(`${opened.name} — Deja`);
 
       view.setDocument(opened);
@@ -58,6 +65,9 @@ function load(path: string): Promise<void> {
       ui.stage.focus();
     } catch (error) {
       reportError(error);
+    } finally {
+      opening = false;
+      syncBusy();
     }
   });
   return loadQueue;
@@ -85,6 +95,7 @@ function applyZoom(anchor?: ZoomAnchor, debounce = false) {
 }
 
 function setZoom(next: Zoom, anchor?: ZoomAnchor, debounce = false) {
+  if (!info) return;
   zoom = next;
   applyZoom(anchor, debounce);
 }
@@ -107,7 +118,10 @@ const commands: Record<string, () => void> = {
   "goto-page": () => ui.pageInput.focus(),
 };
 
-const run = (id: string) => commands[id]?.();
+const run = (id: string) => {
+  if (id !== "open" && !info) return;
+  commands[id]?.();
+};
 
 // ── UI sync ─────────────────────────────────────────────────────────────────
 
@@ -116,7 +130,6 @@ function syncPager(current: number) {
   if (document.activeElement !== ui.pageInput) {
     ui.pageInput.value = String(current + 1);
   }
-  ui.pageInput.size = String(info.pages.length).length;
   ui.prev.disabled = current <= 0;
   ui.next.disabled = current >= info.pages.length - 1;
 }
@@ -128,15 +141,21 @@ function syncZoom() {
 }
 
 /** Shows the sweep bar only if the work outlasts a glance. */
+let opening = false;
+let rendering = false;
 let busyTimer: number | undefined;
 
-function setBusy(busy: boolean) {
-  window.clearTimeout(busyTimer);
+function syncBusy() {
+  const busy = opening || rendering;
   if (!busy) {
+    window.clearTimeout(busyTimer);
+    busyTimer = undefined;
     delete ui.loading.dataset.busy;
     return;
   }
+  if (ui.loading.dataset.busy === "true" || busyTimer !== undefined) return;
   busyTimer = window.setTimeout(() => {
+    busyTimer = undefined;
     ui.loading.dataset.busy = "true";
   }, 180);
 }
@@ -200,13 +219,15 @@ let gestureScale: number | null = null;
 
 ui.stage.addEventListener("gesturestart", (event) => {
   event.preventDefault();
-  if (info) gestureScale = (event as PinchEvent).scale;
+  const pinch = event as PinchEvent;
+  if (info && pinch.scale > 0) gestureScale = pinch.scale;
 }, { passive: false });
 
 ui.stage.addEventListener("gesturechange", (event) => {
   if (gestureScale === null) return;
   event.preventDefault();
   const pinch = event as PinchEvent;
+  if (pinch.scale <= 0) return;
   const value = clamp(scale * pinch.scale / gestureScale, MIN_SCALE, MAX_SCALE);
   gestureScale = pinch.scale;
   setZoom({ kind: "scale", value }, { x: pinch.clientX, y: pinch.clientY }, true);
@@ -217,6 +238,10 @@ ui.stage.addEventListener("gestureend", (event) => {
   event.preventDefault();
   gestureScale = null;
 }, { passive: false });
+
+window.addEventListener("blur", () => {
+  gestureScale = null;
+});
 
 // Ctrl/⌘ + wheel is the conventional zoom gesture; plain wheel keeps scrolling.
 ui.stage.addEventListener(
@@ -258,7 +283,7 @@ ui.stage.addEventListener("pointerdown", () => ui.stage.focus());
 const isDjvu = (path: string) => /\.djvu?$/i.test(path);
 
 void getCurrentWebview().onDragDropEvent(({ payload }) => {
-  if (payload.type === "over") {
+  if (payload.type === "enter" || payload.type === "over") {
     ui.app.dataset.dropping = "true";
   } else if (payload.type === "drop") {
     delete ui.app.dataset.dropping;
