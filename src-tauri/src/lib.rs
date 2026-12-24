@@ -52,7 +52,6 @@ fn take_pending_open(pending: State<'_, PendingOpen>) -> Option<String> {
     pending.0.lock().ok()?.take()
 }
 
-#[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
