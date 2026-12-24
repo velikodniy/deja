@@ -352,17 +352,33 @@ fn read_cstr<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     Some(&rest[..nul])
 }
 
+struct DirmEntry<'a> {
+    id: &'a [u8],
+    // Optional name and title in file order. An empty field still has a terminator.
+    labels: [Option<&'a [u8]>; 2],
+}
+
+fn read_dirm_entry<'a>(meta: &'a [u8], pos: &mut usize, flag: u8) -> Option<DirmEntry<'a>> {
+    let id = read_cstr(meta, pos)?;
+    let mut labels = [None; 2];
+    for (field, mask) in labels.iter_mut().zip([0x80, 0x40]) {
+        if flag & mask != 0 {
+            *field = Some(read_cstr(meta, pos)?);
+        }
+    }
+    Some(DirmEntry { id, labels })
+}
+
 fn has_non_utf8_dirm_strings(meta: &[u8], count: usize) -> Option<bool> {
     let flags = meta.get(count * 3..count * 4)?;
     let mut pos = count * 4;
     for &flag in flags {
-        if std::str::from_utf8(read_cstr(meta, &mut pos)?).is_err() {
+        let entry = read_dirm_entry(meta, &mut pos, flag)?;
+        if std::iter::once(entry.id)
+            .chain(entry.labels.into_iter().flatten())
+            .any(|raw| std::str::from_utf8(raw).is_err())
+        {
             return Some(true);
-        }
-        for mask in [0x80, 0x40] {
-            if flag & mask != 0 && std::str::from_utf8(read_cstr(meta, &mut pos)?).is_err() {
-                return Some(true);
-            }
         }
     }
     Some(false)
@@ -380,14 +396,9 @@ fn rewrite_dirm_chunk(
     let mut existing = HashSet::new();
     let mut scan = count * 4;
     for &flag in flags {
-        let raw_id = read_cstr(meta, &mut scan)?;
-        if std::str::from_utf8(raw_id).is_ok() {
-            existing.insert(raw_id.to_vec());
-        }
-        for mask in [0x80, 0x40] {
-            if flag & mask != 0 {
-                read_cstr(meta, &mut scan)?;
-            }
+        let entry = read_dirm_entry(meta, &mut scan, flag)?;
+        if std::str::from_utf8(entry.id).is_ok() {
+            existing.insert(entry.id.to_vec());
         }
     }
 
@@ -397,7 +408,7 @@ fn rewrite_dirm_chunk(
     let mut pos = count * 4;
 
     for &flag in flags {
-        let raw_id = read_cstr(meta, &mut pos)?;
+        let DirmEntry { id: raw_id, labels } = read_dirm_entry(meta, &mut pos, flag)?;
         if std::str::from_utf8(raw_id).is_ok() {
             new_meta.extend_from_slice(raw_id);
         } else {
@@ -408,15 +419,9 @@ fn rewrite_dirm_chunk(
         }
         new_meta.push(0);
 
-        for mask in [0x80, 0x40] {
-            if flag & mask != 0 {
-                let raw = read_cstr(meta, &mut pos)?;
-                match std::str::from_utf8(raw) {
-                    Ok(_) => new_meta.extend_from_slice(raw),
-                    Err(_) => new_meta.extend_from_slice(String::from_utf8_lossy(raw).as_bytes()),
-                }
-                new_meta.push(0);
-            }
+        for raw in labels.into_iter().flatten() {
+            new_meta.extend_from_slice(String::from_utf8_lossy(raw).as_bytes());
+            new_meta.push(0);
         }
     }
 
@@ -587,6 +592,71 @@ mod tests {
             library.render(info.id, 9, 100, 100).is_err(),
             "page past the end must fail"
         );
+    }
+
+    // Exercise the directory in isolation, without encoding page images. The
+    // offset table is unused because this fixture has no component forms.
+    fn normalize_directory(flags: &[u8], strings: &[u8]) -> Option<Vec<u8>> {
+        let count = flags.len();
+        let mut meta = vec![0; count * 3];
+        meta.extend_from_slice(flags);
+        meta.extend_from_slice(strings);
+
+        let mut data = vec![0x81];
+        data.extend_from_slice(&(count as u16).to_be_bytes());
+        let meta_start = 3 + count * 4;
+        data.resize(meta_start, 0);
+        data.extend(bzz_encode::bzz_encode(&meta));
+        let dirm = Chunk::Leaf { id: *b"DIRM", data };
+        let bytes = iff::partial_emit(*b"DJVM", &[iff::EmitPart::Chunk(&dirm)]).expect("index");
+        let normalized = normalize_legacy_dirm_ids(&bytes)?;
+        let directory = find_bundled_dirm(&normalized).expect("rewritten directory");
+        let mut result = bzz::bzz_decode(&directory[meta_start..]).expect("rewritten metadata");
+        assert_eq!(&result[..count * 4], &meta[..count * 4]);
+        result.drain(..count * 4);
+        Some(result)
+    }
+
+    #[test]
+    fn legacy_id_avoids_a_later_valid_id() {
+        let strings = normalize_directory(
+            &[0xc0, 0x81, 0x41, 0x01],
+            b"\x80\0name\0title\0__deja_80\0\0p2\0second\0p3\0",
+        )
+        .expect("legacy ID needs replacement");
+        let mut fields = strings.splitn(2, |&byte| byte == 0);
+        let id = fields.next().unwrap();
+        assert!(!id.is_empty() && id.is_ascii());
+        assert_ne!(id, b"__deja_80");
+        assert_eq!(
+            fields.next().unwrap(),
+            b"name\0title\0__deja_80\0\0p2\0second\0p3\0"
+        );
+    }
+
+    #[test]
+    fn only_invalid_labels_need_conversion_when_ids_are_utf8() {
+        for flag in [0x81, 0x41] {
+            let flags = [flag, 0xc1];
+            let valid = "a\0café\0b\0\0title\0".as_bytes();
+            assert!(normalize_directory(&flags, valid).is_none());
+            let rewritten = normalize_directory(&flags, b"a\0bad\xff\0b\0\0title\0")
+                .expect("legacy label needs conversion");
+            assert_eq!(rewritten, "a\0bad\u{fffd}\0b\0\0title\0".as_bytes());
+        }
+    }
+
+    #[test]
+    fn truncated_directory_does_not_apply_partial_replacements() {
+        // The first ID triggers normalization before the incomplete second entry.
+        for (flag, strings) in [
+            (0x01, &b"\x80\0id"[..]),
+            (0x81, b"\x80\0id\0name"),
+            (0x41, b"\x80\0id\0"),
+            (0xc1, b"\x80\0id\0name\0title"),
+        ] {
+            assert!(normalize_directory(&[0, flag], strings).is_none());
+        }
     }
 
     #[test]
