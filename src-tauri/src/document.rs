@@ -774,6 +774,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reopening_after_a_decode_panic_restores_rendering() {
+        let (library, info, file) = sample(1);
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = library.lock().expect("lock");
+            panic!("interrupted decode");
+        });
+        assert!(library.render(info.id, 0, PAGE_W, PAGE_H).is_err());
+
+        let reopened = library.open(file.path()).expect("reopen");
+        assert!(library
+            .render(reopened.id, 0, PAGE_W, PAGE_H)
+            .expect("render after recovery")
+            .is_some());
+    }
+
     /// Without eviction, every rendered page would keep its decoded layers for
     /// the life of the document. Render well past a deliberately tiny budget
     /// and check the retained total is actually pulled back down.
