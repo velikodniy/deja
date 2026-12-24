@@ -242,7 +242,9 @@ fn encode_png(pixmap: &Pixmap) -> Result<Vec<u8>, String> {
     let (width, height) = (pixmap.width, pixmap.height);
     let rgba = pixmap.data.as_slice();
     let grey = rgba
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .all(|px| px[0] == px[1] && px[1] == px[2]);
     let channels = if grey { 1 } else { 3 };
 
@@ -265,11 +267,11 @@ fn encode_png(pixmap: &Pixmap) -> Result<Vec<u8>, String> {
 
         for src in rgba.chunks_exact(row_pixels * 4) {
             if grey {
-                for (dst, px) in row.iter_mut().zip(src.chunks_exact(4)) {
+                for (dst, px) in row.iter_mut().zip(src.as_chunks::<4>().0) {
                     *dst = px[0];
                 }
             } else {
-                for (dst, px) in row.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+                for (dst, px) in row.as_chunks_mut::<3>().0.iter_mut().zip(src.as_chunks::<4>().0) {
                     dst.copy_from_slice(&px[..3]);
                 }
             }
