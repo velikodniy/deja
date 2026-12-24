@@ -1,5 +1,5 @@
 import { renderPage, type DocumentInfo } from "./api";
-import { GAP, pageBox, renderSize } from "./zoom";
+import { clamp, GAP, pageBox, renderSize } from "./zoom";
 
 /**
  * How far outside the viewport a page is still worth having ready. This is the
@@ -20,13 +20,26 @@ const ZOOM_RENDER_DEBOUNCE_MS = 90;
 export interface PageViewHooks {
   onCurrentChange(index: number): void;
   onBusyChange(busy: boolean): void;
-  onError(message: string): void;
+  onError(error: unknown): void;
 }
 
 /** Zoom origin in viewport (client) coordinates. */
 export interface ZoomAnchor {
   x: number;
   y: number;
+}
+
+interface Sheet {
+  el: HTMLElement;
+  img: HTMLImageElement;
+}
+
+interface AnchorSnapshot {
+  el: HTMLElement;
+  fracX: number;
+  fracY: number;
+  clientX: number;
+  clientY: number;
 }
 
 /**
@@ -39,7 +52,7 @@ export interface ZoomAnchor {
  */
 export class PageView {
   private info: DocumentInfo | null = null;
-  private sheets: HTMLElement[] = [];
+  private sheets: Sheet[] = [];
   private scale = Number.NaN;
   private current = 0;
   // Scroll offsets may be rounded to whole CSS pixels. Carry the remainder
@@ -115,17 +128,17 @@ export class PageView {
     this.zoomScroll = { left: 0, top: 0, remainderX: 0, remainderY: 0 };
 
     this.sheets = info.pages.map((_, index) => {
-      const sheet = document.createElement("figure");
-      sheet.className = "sheet";
-      sheet.dataset.page = String(index);
+      const el = document.createElement("figure");
+      el.className = "sheet";
+      el.dataset.page = String(index);
       const img = document.createElement("img");
       img.alt = "";
       img.draggable = false;
-      sheet.append(img);
-      return sheet;
+      el.append(img);
+      return { el, img };
     });
 
-    this.docEl.replaceChildren(...this.sheets);
+    this.docEl.replaceChildren(...this.sheets.map((sheet) => sheet.el));
     this.watching = false;
     this.stage.scrollLeft = 0;
     this.stage.scrollTop = 0;
@@ -137,91 +150,123 @@ export class PageView {
     this.scale = scale;
     if (!this.info) return;
 
-    const stage = this.stage.getBoundingClientRect();
-    point ??= {
-      x: stage.left + this.stage.clientLeft + this.stage.clientWidth / 2,
-      y: stage.top + this.stage.clientTop + this.stage.clientHeight / 2,
-    };
-
-    // Find the page under the anchor, independently of the current-page indicator.
-    // In a gap, use the following page's edge; gap/padding pixels do not scale.
-    let lo = 0;
-    let hi = this.sheets.length - 1;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      if (this.sheets[mid]!.getBoundingClientRect().bottom < point.y) lo = mid + 1;
-      else hi = mid;
-    }
-    const anchor = this.sheets[lo];
-    const before = anchor?.getBoundingClientRect();
-    const anchored = before && before.width > 0 && before.height > 0;
-    const remainderX =
-      this.stage.scrollLeft === this.zoomScroll.left ? this.zoomScroll.remainderX : 0;
-    const remainderY =
-      this.stage.scrollTop === this.zoomScroll.top ? this.zoomScroll.remainderY : 0;
-    const left = (before?.left ?? 0) - remainderX;
-    const top = (before?.top ?? 0) - remainderY;
-    const x = anchored ? Math.min(Math.max((point.x - left) / before.width, 0), 1) : 0;
-    const y = anchored ? Math.min(Math.max((point.y - top) / before.height, 0), 1) : 0;
-
-    this.info.pages.forEach((page, index) => {
-      const sheet = this.sheets[index];
-      if (!sheet) return;
-      const box = pageBox(page, scale);
-      sheet.style.width = `${box.width}px`;
-      sheet.style.height = `${box.height}px`;
-    });
-
-    if (anchor && anchored) {
-      const after = anchor.getBoundingClientRect();
-      // The browser clamps these offsets at the document edges. Measure after
-      // layout so centring and fixed page gaps are included in the correction.
-      const targetLeft = this.stage.scrollLeft + after.left + x * after.width - (left + x * before.width);
-      const targetTop = this.stage.scrollTop + after.top + y * after.height - (top + y * before.height);
-      this.stage.scrollLeft = targetLeft;
-      this.stage.scrollTop = targetTop;
-      this.zoomScroll.left = this.stage.scrollLeft;
-      this.zoomScroll.top = this.stage.scrollTop;
-      // A clamped anchor must not create "zoom debt" when direction reverses.
-      this.zoomScroll.remainderX =
-        targetLeft >= 0 && targetLeft <= this.stage.scrollWidth - this.stage.clientWidth
-          ? targetLeft - this.stage.scrollLeft : 0;
-      this.zoomScroll.remainderY =
-        targetTop >= 0 && targetTop <= this.stage.scrollHeight - this.stage.clientHeight
-          ? targetTop - this.stage.scrollTop : 0;
-    }
+    const anchor = this.captureAnchor(point);
+    this.layoutSheets(scale);
+    if (anchor) this.restoreAnchor(anchor);
 
     if (!this.watching) {
       // First layout: start watching now that every page has a real box, so the
       // observer reports the handful of pages actually on screen rather than
       // the whole document stacked at zero height.
       this.watching = true;
-      for (const sheet of this.sheets) this.observer.observe(sheet);
+      for (const { el } of this.sheets) this.observer.observe(el);
       return;
     }
 
-    if (changed) {
-      // Existing images stay on screen, stretched, until their replacement
-      // arrives — re-rendering should never flash the page white.
-      window.clearTimeout(this.renderTimer);
-      this.renderTimer = undefined;
-      if (debounce) {
-        this.renderTimer = window.setTimeout(() => {
-          this.renderTimer = undefined;
-          this.reconcile();
-        }, ZOOM_RENDER_DEBOUNCE_MS);
-      } else {
-        this.reconcile();
-      }
-    }
+    if (changed) this.scheduleRerender(debounce);
   }
 
   scrollToPage(index: number) {
-    const target = Math.min(Math.max(index, 0), this.pageCount - 1);
+    const target = clamp(index, 0, this.pageCount - 1);
     if (!this.sheets[target]) return;
     this.stage.scrollTo({ top: this.topOf(target) - GAP });
     // Reflect the jump immediately rather than waiting for the scroll handler.
     this.setCurrent(target);
+  }
+
+  // ── Layout & zoom anchoring ───────────────────────────────────────────────
+
+  private findSheetAt(clientY: number): Sheet {
+    // Find the page under the anchor, independently of the current-page indicator.
+    // In a gap, use the following page's edge; gap/padding pixels do not scale.
+    let lo = 0;
+    let hi = this.sheets.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (this.sheets[mid]!.el.getBoundingClientRect().bottom < clientY) lo = mid + 1;
+      else hi = mid;
+    }
+    return this.sheets[lo]!;
+  }
+
+  private captureAnchor(point?: ZoomAnchor): AnchorSnapshot | null {
+    if (this.sheets.length === 0) return null;
+
+    const stage = this.stage.getBoundingClientRect();
+    const origin = point ?? {
+      x: stage.left + this.stage.clientLeft + this.stage.clientWidth / 2,
+      y: stage.top + this.stage.clientTop + this.stage.clientHeight / 2,
+    };
+
+    const sheet = this.findSheetAt(origin.y);
+    const before = sheet.el.getBoundingClientRect();
+    if (before.width <= 0 || before.height <= 0) return null;
+
+    const remainderX =
+      this.stage.scrollLeft === this.zoomScroll.left ? this.zoomScroll.remainderX : 0;
+    const remainderY =
+      this.stage.scrollTop === this.zoomScroll.top ? this.zoomScroll.remainderY : 0;
+    const left = before.left - remainderX;
+    const top = before.top - remainderY;
+    const fracX = clamp((origin.x - left) / before.width, 0, 1);
+    const fracY = clamp((origin.y - top) / before.height, 0, 1);
+
+    return {
+      el: sheet.el,
+      fracX,
+      fracY,
+      clientX: left + fracX * before.width,
+      clientY: top + fracY * before.height,
+    };
+  }
+
+  private layoutSheets(scale: number) {
+    if (!this.info) return;
+    this.info.pages.forEach((page, index) => {
+      const sheet = this.sheets[index];
+      if (!sheet) return;
+      const box = pageBox(page, scale);
+      sheet.el.style.width = `${box.width}px`;
+      sheet.el.style.height = `${box.height}px`;
+    });
+  }
+
+  private restoreAnchor(anchor: AnchorSnapshot) {
+    const after = anchor.el.getBoundingClientRect();
+    // The browser clamps these offsets at the document edges. Measure after
+    // layout so centring and fixed page gaps are included in the correction.
+    const targetLeft =
+      this.stage.scrollLeft + after.left + anchor.fracX * after.width - anchor.clientX;
+    const targetTop =
+      this.stage.scrollTop + after.top + anchor.fracY * after.height - anchor.clientY;
+    this.stage.scrollLeft = targetLeft;
+    this.stage.scrollTop = targetTop;
+    this.zoomScroll.left = this.stage.scrollLeft;
+    this.zoomScroll.top = this.stage.scrollTop;
+    // A clamped anchor must not create "zoom debt" when direction reverses.
+    this.zoomScroll.remainderX =
+      targetLeft >= 0 && targetLeft <= this.stage.scrollWidth - this.stage.clientWidth
+        ? targetLeft - this.stage.scrollLeft
+        : 0;
+    this.zoomScroll.remainderY =
+      targetTop >= 0 && targetTop <= this.stage.scrollHeight - this.stage.clientHeight
+        ? targetTop - this.stage.scrollTop
+        : 0;
+  }
+
+  private scheduleRerender(debounce: boolean) {
+    // Existing images stay on screen, stretched, until their replacement
+    // arrives — re-rendering should never flash the page white.
+    window.clearTimeout(this.renderTimer);
+    this.renderTimer = undefined;
+    if (debounce) {
+      this.renderTimer = window.setTimeout(() => {
+        this.renderTimer = undefined;
+        this.reconcile();
+      }, ZOOM_RENDER_DEBOUNCE_MS);
+    } else {
+      this.reconcile();
+    }
   }
 
   // ── Rendering ─────────────────────────────────────────────────────────────
@@ -281,13 +326,13 @@ export class PageView {
       const previous = this.rendered.get(index);
       this.rendered.set(index, { url, width: size.width, height: size.height });
 
-      const img = this.sheets[index]?.firstElementChild as HTMLImageElement | undefined;
-      if (img) img.src = url;
+      const sheet = this.sheets[index];
+      if (sheet) sheet.img.src = url;
       if (previous) URL.revokeObjectURL(previous.url);
       succeeded = true;
     } catch (error) {
       if (docId === this.info?.id) {
-        this.hooks.onError(typeof error === "string" ? error : String(error));
+        this.hooks.onError(error);
       }
     } finally {
       if (this.inFlight.get(index) === requestId) {
@@ -312,7 +357,7 @@ export class PageView {
     if (!entry) return;
     this.rendered.delete(index);
     URL.revokeObjectURL(entry.url);
-    (this.sheets[index]?.firstElementChild as HTMLImageElement | undefined)?.removeAttribute("src");
+    this.sheets[index]?.img.removeAttribute("src");
   }
 
   // ── Position ──────────────────────────────────────────────────────────────
@@ -322,7 +367,7 @@ export class PageView {
     const sheet = this.sheets[index];
     if (!sheet) return 0;
     return (
-      sheet.getBoundingClientRect().top -
+      sheet.el.getBoundingClientRect().top -
       this.stage.getBoundingClientRect().top +
       this.stage.scrollTop
     );
@@ -335,7 +380,7 @@ export class PageView {
     let bestOverlap = -Infinity;
 
     for (const index of this.visible) {
-      const rect = this.sheets[index]?.getBoundingClientRect();
+      const rect = this.sheets[index]?.el.getBoundingClientRect();
       if (!rect) continue;
       const overlap = Math.min(rect.bottom, stage.bottom) - Math.max(rect.top, stage.top);
       if (overlap > bestOverlap) {
