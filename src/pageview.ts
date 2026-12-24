@@ -117,6 +117,8 @@ export class PageView {
     this.renderTimer = undefined;
     for (const index of [...this.rendered.keys()]) this.release(index);
     this.observer.disconnect();
+    // disconnect() stops observation but leaves queued entries for the old sheets.
+    this.observer.takeRecords();
     this.visible.clear();
     this.inFlight.clear();
     this.hooks.onBusyChange(false);
