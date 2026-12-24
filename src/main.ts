@@ -126,7 +126,7 @@ const commands = {
 type Command = keyof typeof commands;
 
 function isCommand(id: string): id is Command {
-  return Object.hasOwn(commands, id);
+  return Object.prototype.hasOwnProperty.call(commands, id);
 }
 
 function run(id: string) {
