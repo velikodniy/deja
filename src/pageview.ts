@@ -286,6 +286,8 @@ export class PageView {
   }
 
   private pump() {
+    // Observer callbacks and completed requests can also drain the queue.
+    if (this.renderTimer !== undefined) return;
     while (this.inFlight.size < MAX_IN_FLIGHT && this.queue.length > 0) {
       const index = this.queue.shift()!;
       if (!this.visible.has(index) || !this.needsRender(index) || this.inFlight.has(index)) {
@@ -302,10 +304,12 @@ export class PageView {
     return renderSize(page, box.width, window.devicePixelRatio || 1);
   }
 
-  private needsRender(index: number) {
+  private needsRender(
+    index: number,
+    entry: { width: number; height: number } | undefined = this.rendered.get(index),
+  ) {
     const wanted = this.targetRenderSize(index);
     if (!wanted) return false;
-    const entry = this.rendered.get(index);
     return !entry || entry.width !== wanted.width || entry.height !== wanted.height;
   }
 
@@ -318,11 +322,12 @@ export class PageView {
     const requestId = ++this.nextRequestId;
     this.inFlight.set(index, requestId);
     this.hooks.onBusyChange(true);
-    let succeeded = false;
 
     try {
       const blob = await renderPage(docId, index, size.width, size.height);
       if (!blob || docId !== this.info?.id || !this.visible.has(index)) return;
+      // The reader may have zoomed back to the image already on screen.
+      if (!this.needsRender(index)) return;
 
       const url = URL.createObjectURL(blob);
       const previous = this.rendered.get(index);
@@ -331,9 +336,8 @@ export class PageView {
       const sheet = this.sheets[index];
       if (sheet) sheet.img.src = url;
       if (previous) URL.revokeObjectURL(previous.url);
-      succeeded = true;
     } catch (error) {
-      if (docId === this.info?.id) {
+      if (docId === this.info?.id && !this.needsRender(index, size)) {
         this.hooks.onError(error);
       }
     } finally {
@@ -344,7 +348,7 @@ export class PageView {
         this.hooks.onBusyChange(this.inFlight.size > 0);
         // Requeue if scale changed while this render was in flight, without
         // automatically retrying failures at the same size.
-        if (succeeded && this.renderTimer === undefined && this.needsRender(index)) {
+        if (this.renderTimer === undefined && this.visible.has(index) && this.needsRender(index, size)) {
           this.reconcile();
         } else {
           this.pump();
