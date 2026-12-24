@@ -60,7 +60,14 @@ npm run tauri build
 This builds the frontend and Rust backend in release mode, then creates
 `src-tauri/target/release/bundle/macos/Deja.app`.
 
-To check and build only the frontend, run `npm run build`.
+To check and build only the frontend, run `npm run build`. To run the Rust backend
+tests, run `cargo test --manifest-path src-tauri/Cargo.toml --lib`.
+
+To generate a 12-page sample `.djvu` document for local testing:
+
+```sh
+cargo run --manifest-path src-tauri/Cargo.toml --example make_sample -- sample.djvu
+```
 
 ### Releases
 
